@@ -70,18 +70,11 @@ service cloud.firestore {
     }
 
     function isRider() {
-      return isSignedIn() && (
-        (
-          exists(userDocPath())
-          && get(userDocPath()).data.get('role', '') == 'rider'
-          && get(userDocPath()).data.get('blocked', false) != true
-          && get(userDocPath()).data.get('isBlocked', false) != true
-        ) || (
-          exists(riderDocPath())
-          && get(riderDocPath()).data.get('blocked', false) != true
-          && get(riderDocPath()).data.get('isBlocked', false) != true
-        )
-      );
+      return isSignedIn()
+        && exists(riderDocPath())
+        && get(riderDocPath()).data.get('status', '') == 'approved'
+        && get(riderDocPath()).data.get('blocked', false) != true
+        && get(riderDocPath()).data.get('isBlocked', false) != true;
     }
 
     // ============================================================
@@ -514,6 +507,7 @@ service cloud.firestore {
         isAdmin()
         || (
           isOwner(riderId)
+          && incoming().get('status', '') == 'pending'
           && incoming().get('blocked', false) == false
           && incoming().get('isBlocked', false) == false
         )
