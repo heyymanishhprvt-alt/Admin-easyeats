@@ -1,0 +1,722 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // ============================================================
+    // GLOBAL DEFAULT DENY SAFETY NET
+    // ============================================================
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // ============================================================
+    // CORE AUTH, ROLE & VALIDATION PRIMITIVES
+    // ============================================================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() > 0 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function optionalString(data, key, maxLen) {
+      return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function optionalNumber(data, key) {
+      return !(key in data) || data[key] == null || data[key] is number;
+    }
+
+    function optionalBool(data, key) {
+      return !(key in data) || data[key] == null || data[key] is bool;
+    }
+
+    function isBootstrapAdmin() {
+      return isSignedIn()
+        && request.auth.token.email == 'manishhprvt@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function userDocPath() {
+      return /databases/$(database)/documents/users/$(request.auth.uid);
+    }
+
+    function riderDocPath() {
+      return /databases/$(database)/documents/riders/$(request.auth.uid);
+    }
+
+    function isAdmin() {
+      return isBootstrapAdmin() || (
+        isSignedIn()
+        && request.auth.token.email_verified == true
+        && exists(userDocPath())
+        && get(userDocPath()).data.get('blocked', false) != true
+        && get(userDocPath()).data.get('isBlocked', false) != true
+        && get(userDocPath()).data.get('role', '') in ['admin', 'super_admin']
+      );
+    }
+
+    function isRider() {
+      return isSignedIn() && (
+        (
+          exists(userDocPath())
+          && get(userDocPath()).data.get('role', '') == 'rider'
+          && get(userDocPath()).data.get('blocked', false) != true
+          && get(userDocPath()).data.get('isBlocked', false) != true
+        ) || (
+          exists(riderDocPath())
+          && get(riderDocPath()).data.get('blocked', false) != true
+          && get(riderDocPath()).data.get('isBlocked', false) != true
+        )
+      );
+    }
+
+    // ============================================================
+    // ENTITY VALIDATION BLUEPRINTS
+    // ============================================================
+    function isValidUserPayload(data) {
+      return optionalString(data, 'uid', 128)
+        && optionalString(data, 'name', 120)
+        && optionalString(data, 'displayName', 120)
+        && optionalString(data, 'email', 160)
+        && optionalString(data, 'phone', 32)
+        && optionalString(data, 'phoneNumber', 32)
+        && optionalString(data, 'referralCode', 32)
+        && optionalNumber(data, 'walletBalancePaise')
+        && optionalNumber(data, 'walletEarnedPaise')
+        && optionalNumber(data, 'referralsCount')
+        && optionalNumber(data, 'referralEarnedPaise')
+        && optionalBool(data, 'referralRewardPending')
+        && optionalBool(data, 'blocked')
+        && optionalBool(data, 'isBlocked');
+    }
+
+    function isValidSelfUserCreate(data) {
+      return isValidUserPayload(data)
+        && data.get('role', 'customer') in ['customer', 'rider']
+        && (!('staffRole' in data) || data.staffRole == null)
+        && data.get('blocked', false) == false
+        && data.get('isBlocked', false) == false
+        && data.get('walletBalancePaise', 0) == 0
+        && data.get('walletEarnedPaise', 0) == 0
+        && data.get('referralsCount', 0) == 0
+        && data.get('referralEarnedPaise', 0) == 0;
+    }
+
+    function isValidSelfUserUpdate() {
+      return !incoming().diff(existing()).affectedKeys().hasAny([
+        'role',
+        'staffRole',
+        'blocked',
+        'isBlocked',
+        'walletEarnedPaise',
+        'referralsCount',
+        'referralEarnedPaise'
+      ])
+      && incoming().get('walletBalancePaise', 0) >= 0
+      && incoming().get('walletBalancePaise', 0) <= existing().get('walletBalancePaise', 0);
+    }
+
+    function isValidCategory(data) {
+      return data.name is string && data.name.size() >= 1 && data.name.size() <= 80
+        && optionalString(data, 'description', 300)
+        && optionalString(data, 'imageUrl', 2000)
+        && optionalString(data, 'image', 2000)
+        && optionalNumber(data, 'sortOrder')
+        && optionalBool(data, 'active');
+    }
+
+    function isValidProduct(data) {
+      return data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && optionalString(data, 'description', 1000)
+        && optionalString(data, 'category', 80)
+        && optionalString(data, 'categoryId', 128)
+        && optionalString(data, 'imageUrl', 2000)
+        && optionalString(data, 'image', 2000)
+        && optionalNumber(data, 'pricePaise')
+        && optionalNumber(data, 'sellingPricePaise')
+        && optionalNumber(data, 'price')
+        && optionalNumber(data, 'sellingPrice')
+        && optionalNumber(data, 'mrp')
+        && optionalNumber(data, 'stock')
+        && optionalBool(data, 'isVeg')
+        && optionalBool(data, 'veg')
+        && optionalBool(data, 'isAvailable')
+        && optionalBool(data, 'available')
+        && (!('keywords' in data) || (data.keywords is list && data.keywords.size() <= 30));
+    }
+
+    function isValidUtrNumber(data) {
+      return !('utrNumber' in data)
+        || data.utrNumber == null
+        || data.utrNumber == ''
+        || (data.utrNumber is string && data.utrNumber.matches('^[A-Za-z0-9_-]{6,40}$'));
+    }
+
+    function isValidScreenshotUrl(data) {
+      return !('paymentScreenshotUrl' in data)
+        || data.paymentScreenshotUrl == null
+        || data.paymentScreenshotUrl == ''
+        || (
+          data.paymentScreenshotUrl is string
+          && (
+            (
+              data.paymentScreenshotUrl.size() <= 368640
+              && data.paymentScreenshotUrl.matches('^data:image\\/(png|jpeg|jpg|webp|gif);base64,[A-Za-z0-9+/=]+$')
+            )
+            || (
+              data.paymentScreenshotUrl.size() <= 2000
+              && data.paymentScreenshotUrl.matches('^https://.*')
+            )
+          )
+        );
+    }
+
+    function isValidOrderPayload(data) {
+      return optionalString(data, 'orderNumber', 64)
+        && optionalString(data, 'userId', 128)
+        && optionalString(data, 'customerId', 128)
+        && optionalString(data, 'customerName', 120)
+        && optionalString(data, 'customerPhone', 32)
+        && optionalString(data, 'phone', 32)
+        && optionalString(data, 'address', 500)
+        && optionalString(data, 'deliveryAddress', 500)
+        && optionalString(data, 'rejectReason', 300)
+        && optionalString(data, 'cancellationReason', 500)
+        && optionalString(data, 'uiPaymentMethod', 32)
+        && optionalString(data, 'paymentStatus', 24)
+        && optionalString(data, 'manualVerificationStatus', 32)
+        && optionalString(data, 'paymentVerifiedBy', 160)
+        && optionalString(data, 'paymentVerificationNote', 500)
+        && optionalString(data, 'couponCode', 30)
+        && isValidUtrNumber(data)
+        && isValidScreenshotUrl(data)
+        && optionalNumber(data, 'walletUsedPaise')
+        && optionalNumber(data, 'totalPaise')
+        && optionalNumber(data, 'total')
+        && optionalNumber(data, 'lat')
+        && optionalNumber(data, 'lng')
+        && optionalNumber(data, 'deliveryLat')
+        && optionalNumber(data, 'deliveryLng')
+        && optionalNumber(data, 'riderLat')
+        && optionalNumber(data, 'riderLng')
+        && (!('items' in data) || (data.items is list && data.items.size() <= 100));
+    }
+
+    function isOrderCustomer(data) {
+      return isSignedIn() && (
+        data.get('userId', '') == request.auth.uid
+        || data.get('customerId', '') == request.auth.uid
+      );
+    }
+
+    function isValidCustomerOrderCreate(data) {
+      return isOrderCustomer(data)
+        && data.get('status', 'PLACED') in ['PLACED', 'PENDING_PAYMENT', 'UNDER_REVIEW', 'placed', 'pending_payment', 'under_review']
+        && data.get('paid', false) == false
+        && data.get('paymentStatus', 'PENDING') != 'PAID'
+        && (!('manualVerificationStatus' in data) || data.manualVerificationStatus == null || data.manualVerificationStatus in ['PENDING_VERIFICATION', 'NOT_REQUIRED'])
+        && (!('paymentVerifiedAt' in data) || data.paymentVerifiedAt == null)
+        && (!('paymentVerifiedBy' in data) || data.paymentVerifiedBy == null);
+    }
+
+    function isValidCustomerUpiSubmission() {
+      let allowedKeys = [
+        'utrNumber',
+        'paymentScreenshotUrl',
+        'paymentSubmittedAt',
+        'manualVerificationStatus',
+        'uiPaymentMethod',
+        'updatedAt'
+      ];
+      return isOrderCustomer(existing())
+        && existing().get('status', '') in ['PENDING_PAYMENT', 'pending_payment']
+        && existing().get('paid', false) == false
+        && incoming().diff(existing()).affectedKeys().hasOnly(allowedKeys)
+        && incoming().get('paid', false) == false
+        && incoming().get('paymentStatus', 'PENDING') != 'PAID'
+        && incoming().get('manualVerificationStatus', 'PENDING_VERIFICATION') == 'PENDING_VERIFICATION'
+        && incoming().get('utrNumber', '') is string
+        && incoming().get('utrNumber', '').matches('^[A-Za-z0-9_-]{6,40}$');
+    }
+
+    function isValidLifecycleTransition() {
+      let nextStatus = incoming().get('status', '');
+      let curStatus = existing().get('status', '');
+      let needsPaymentForKitchen = nextStatus in ['PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED', 'preparing', 'out_for_delivery', 'delivered'];
+      let paymentSatisfied = incoming().get('paid', false) == true || incoming().get('paymentMethod', '') == 'cod';
+      let stuckUnpaid = curStatus in ['PENDING_PAYMENT', 'FAILED', 'pending_payment', 'failed'];
+      return !needsPaymentForKitchen || (paymentSatisfied && !stuckUnpaid);
+    }
+
+    function isOpenOrAssignedToRider(data) {
+      return data.get('riderId', null) == null
+        || data.get('riderId', '') == ''
+        || data.get('riderId', '') == request.auth.uid
+        || data.get('status', '') in ['PLACED', 'CONFIRMED', 'PREPARING', 'placed', 'accepted', 'preparing'];
+    }
+
+    function isValidRiderOrderUpdate() {
+      let allowedKeys = [
+        'status', 'riderId', 'riderName', 'riderPhone',
+        'riderLat', 'riderLng', 'riderLocation',
+        'paid', 'paymentStatus', 'acceptedAt', 'pickedUpAt', 'deliveredAt', 'updatedAt', 'rejectReason'
+      ];
+      let paymentCleared = existing().get('paid', false) == true
+        || existing().get('paymentMethod', '') == 'cod';
+      let notBlockedStatus = !(existing().get('status', '') in ['PENDING_PAYMENT', 'FAILED', 'CANCELLED', 'pending_payment', 'failed', 'cancelled']);
+      let canClaim = (existing().get('riderId', null) == null || existing().get('riderId', '') == '')
+        && incoming().get('riderId', '') == request.auth.uid;
+      let ownsAssigned = existing().get('riderId', '') == request.auth.uid
+        && incoming().get('riderId', '') == request.auth.uid;
+      return (canClaim || ownsAssigned)
+        && paymentCleared
+        && notBlockedStatus
+        && incoming().diff(existing()).affectedKeys().hasOnly(allowedKeys)
+        && incoming().get('userId', '') == existing().get('userId', '')
+        && incoming().get('customerId', '') == existing().get('customerId', '')
+        && incoming().get('manualVerificationStatus', null) == existing().get('manualVerificationStatus', null);
+    }
+
+    function isValidCustomerOrderCancel() {
+      return isOrderCustomer(existing())
+        && existing().get('status', '') in ['PENDING_PAYMENT', 'UNDER_REVIEW', 'PLACED', 'pending_payment', 'under_review', 'placed']
+        && incoming().get('status', '') in ['CANCELLED', 'cancelled']
+        && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt', 'rejectReason']);
+    }
+
+    function isValidRiderPayload(data) {
+      return optionalString(data, 'name', 120)
+        && optionalString(data, 'phone', 32)
+        && optionalString(data, 'email', 160)
+        && optionalString(data, 'city', 80)
+        && optionalNumber(data, 'lat')
+        && optionalNumber(data, 'lng')
+        && optionalNumber(data, 'currentLat')
+        && optionalNumber(data, 'currentLng')
+        && optionalBool(data, 'online')
+        && optionalBool(data, 'isOnline')
+        && optionalBool(data, 'available')
+        && optionalBool(data, 'blocked')
+        && optionalBool(data, 'isBlocked');
+    }
+
+    function isValidNotification(data) {
+      return data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && (
+          (data.body is string && data.body.size() >= 1 && data.body.size() <= 500)
+          || (data.message is string && data.message.size() >= 1 && data.message.size() <= 500)
+        )
+        && optionalString(data, 'audience', 24)
+        && optionalString(data, 'targetRole', 24)
+        && optionalString(data, 'targetUserId', 128)
+        && optionalString(data, 'targetPhone', 32)
+        && optionalString(data, 'type', 40)
+        && optionalString(data, 'orderId', 128);
+    }
+
+    function isValidCoupon(data) {
+      return data.code is string && data.code.size() >= 2 && data.code.size() <= 30
+        && data.discountType in ['percentage', 'fixed']
+        && data.discountValue is number && data.discountValue >= 0
+        && optionalBool(data, 'active');
+    }
+
+    function isValidPopup(data) {
+      return data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && optionalString(data, 'tag', 40)
+        && optionalString(data, 'description', 400)
+        && optionalString(data, 'buttonText', 60)
+        && optionalString(data, 'imageUrl', 2000)
+        && optionalBool(data, 'active');
+    }
+
+    function isValidReview(data) {
+      return data.rating is number && data.rating >= 1 && data.rating <= 5
+        && optionalString(data, 'orderId', 128)
+        && optionalString(data, 'userId', 128)
+        && optionalString(data, 'customerName', 120)
+        && optionalString(data, 'comment', 1000)
+        && optionalString(data, 'reply', 500)
+        && optionalBool(data, 'hidden');
+    }
+
+    function isValidIssue(data) {
+      return data.riderId is string && data.riderId.size() <= 128
+        && optionalString(data, 'riderName', 120)
+        && optionalString(data, 'category', 80)
+        && optionalString(data, 'description', 1500)
+        && optionalString(data, 'resolutionNote', 500)
+        && data.get('status', 'open') in ['open', 'resolved'];
+    }
+
+    function isValidTrainDelivery(data) {
+      return optionalString(data, 'userId', 128)
+        && optionalString(data, 'customerName', 120)
+        && optionalString(data, 'customerPhone', 32)
+        && optionalString(data, 'pnr', 32)
+        && optionalString(data, 'trainNumberOrName', 120)
+        && optionalString(data, 'stationName', 120)
+        && optionalString(data, 'arrivalDate', 40)
+        && optionalString(data, 'arrivalTime', 40)
+        && optionalString(data, 'arrival', 100)
+        && optionalString(data, 'coach', 24)
+        && optionalString(data, 'seat', 24)
+        && data.get('status', 'PENDING') in ['PENDING', 'CONFIRMED', 'PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED', 'CANCELLED']
+        && optionalString(data, 'riderId', 128)
+        && optionalString(data, 'riderName', 120)
+        && optionalString(data, 'riderPhone', 32)
+        && optionalString(data, 'adminNote', 1000);
+    }
+
+    function isValidTiffinSubscription(data) {
+      return optionalString(data, 'userId', 128)
+        && optionalString(data, 'customerName', 120)
+        && optionalString(data, 'customerPhone', 32)
+        && optionalString(data, 'address', 500)
+        && data.get('planId', 'lunch') in ['lunch', 'dinner', 'combo']
+        && optionalString(data, 'planName', 120)
+        && data.get('foodType', 'Veg') in ['Veg', 'Non-Veg']
+        && optionalString(data, 'startDate', 40)
+        && optionalNumber(data, 'months')
+        && optionalNumber(data, 'pricePerMonthPaise')
+        && optionalNumber(data, 'totalPaise')
+        && optionalNumber(data, 'totalRupees')
+        && optionalBool(data, 'paid')
+        && data.get('paymentStatus', 'PENDING') in ['PENDING', 'PAID', 'REFUNDED']
+        && data.get('status', 'PENDING') in ['PENDING', 'ACTIVE', 'PAUSED', 'COMPLETED', 'CANCELLED']
+        && optionalString(data, 'note', 1000)
+        && optionalString(data, 'adminNote', 1000);
+    }
+
+    function isValidScheduledDelivery(data) {
+      return optionalString(data, 'userId', 128)
+        && optionalString(data, 'customerName', 120)
+        && optionalString(data, 'customerPhone', 32)
+        && optionalString(data, 'address', 500)
+        && optionalString(data, 'scheduledDate', 40)
+        && optionalString(data, 'dayLabel', 24)
+        && optionalString(data, 'scheduledTime', 40)
+        && optionalString(data, 'itemsSummary', 1000)
+        && optionalString(data, 'paymentMethod', 24)
+        && optionalBool(data, 'paid')
+        && data.get('paymentStatus', 'PENDING') in ['PENDING', 'PAID', 'REFUNDED']
+        && data.get('status', 'PENDING') in ['PENDING', 'CONFIRMED', 'PREPARING', 'OUT_FOR_DELIVERY', 'DELIVERED', 'CANCELLED']
+        && optionalString(data, 'riderId', 128)
+        && optionalString(data, 'riderName', 120)
+        && optionalString(data, 'riderPhone', 32)
+        && optionalString(data, 'note', 1000)
+        && optionalString(data, 'adminNote', 1000);
+    }
+
+    function isValidReferral(data) {
+      return optionalString(data, 'referralCode', 32)
+        && optionalString(data, 'referrerUserId', 128)
+        && optionalString(data, 'referrerName', 120)
+        && data.referredUserId is string
+        && data.referredUserId.size() > 0
+        && data.referredUserId.size() <= 128
+        && optionalString(data, 'referredUserName', 120)
+        && optionalString(data, 'referredPhoneMasked', 32)
+        && data.get('status', 'LINKED_PENDING_ORDER') in ['LINKED_PENDING_ORDER', 'ORDER_IN_PROGRESS', 'CREDITED', 'CANCELLED']
+        && optionalNumber(data, 'rewardPaise')
+        && optionalString(data, 'qualifyingOrderId', 128)
+        && optionalString(data, 'qualifyingOrderNumber', 64);
+    }
+
+    // ============================================================
+    // 1. USERS (Shared directory: customer | rider | admin)
+    // ============================================================
+    match /users/{userId} {
+      allow get: if isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdmin()
+        || (isSignedIn() && request.auth.token.email_verified == true && existing().get('email', '') == request.auth.token.email);
+      allow create: if isValidId(userId) && (
+        (isAdmin() && isValidUserPayload(incoming()))
+        || (isOwner(userId) && isValidSelfUserCreate(incoming()))
+      );
+      allow update: if isValidId(userId) && isValidUserPayload(incoming()) && (
+        isAdmin()
+        || (isOwner(userId) && isValidSelfUserUpdate())
+      );
+      allow delete: if isValidId(userId) && isAdmin();
+
+      // Private customer subcollections (saved addresses, cart, favorites, etc.)
+      match /{subcollection}/{docId} {
+        allow read, write: if isOwner(userId) || isAdmin();
+      }
+    }
+
+    // ============================================================
+    // 2. CATEGORIES & PRODUCTS (Public live menu; Admin manages)
+    // ============================================================
+    match /categories/{categoryId} {
+      allow read: if true;
+      allow create, update: if isValidId(categoryId) && isAdmin() && isValidCategory(incoming());
+      allow delete: if isValidId(categoryId) && isAdmin();
+    }
+
+    match /products/{productId} {
+      allow read: if true;
+      allow create, update: if isValidId(productId) && isAdmin() && isValidProduct(incoming());
+      allow delete: if isValidId(productId) && isAdmin();
+    }
+
+    // ============================================================
+    // 3. ORDERS (Shared top-level live collection across all 3 apps)
+    // ============================================================
+    match /orders/{orderId} {
+      allow get: if isValidId(orderId) && (
+        isAdmin()
+        || isRider()
+        || isOrderCustomer(existing())
+      );
+      allow list: if isAdmin()
+        || isRider()
+        || isOrderCustomer(existing());
+      allow create: if isValidId(orderId) && isSignedIn() && isValidOrderPayload(incoming()) && (
+        isAdmin()
+        || isValidCustomerOrderCreate(incoming())
+      );
+      allow update: if isValidId(orderId)
+        && isSignedIn()
+        && isValidOrderPayload(incoming())
+        && isValidLifecycleTransition()
+        && (
+          isAdmin()
+          || (isRider() && isValidRiderOrderUpdate())
+          || isValidCustomerOrderCancel()
+          || isValidCustomerUpiSubmission()
+        );
+      allow delete: if isValidId(orderId) && isAdmin();
+    }
+
+    // ============================================================
+    // 4. RIDERS (Profiles, availability & live GPS)
+    // ============================================================
+    match /riders/{riderId} {
+      allow get: if isValidId(riderId) && (isAdmin() || isOwner(riderId));
+      allow list: if isAdmin();
+      allow create: if isValidId(riderId) && isValidRiderPayload(incoming()) && (
+        isAdmin()
+        || (
+          isOwner(riderId)
+          && incoming().get('blocked', false) == false
+          && incoming().get('isBlocked', false) == false
+        )
+      );
+      allow update: if isValidId(riderId) && isValidRiderPayload(incoming()) && (
+        isAdmin()
+        || (
+          isOwner(riderId)
+          && !incoming().diff(existing()).affectedKeys().hasAny(['blocked', 'isBlocked', 'perDeliveryPaise', 'status'])
+        )
+      );
+      allow delete: if isValidId(riderId) && isAdmin();
+    }
+
+    // ============================================================
+    // 5. NOTIFICATIONS (Admin broadcasts -> Customer & Rider apps)
+    // ============================================================
+    match /notifications/{notificationId} {
+      allow read: if isAdmin() || (
+        isSignedIn() && (
+          existing().get('audience', 'all') in ['all', 'customers']
+          || (existing().get('audience', '') == 'riders' && isRider())
+          || existing().get('targetUserId', '') == request.auth.uid
+          || existing().get('userId', '') == request.auth.uid
+        )
+      );
+      allow create, update: if isValidId(notificationId) && isAdmin() && isValidNotification(incoming());
+      allow delete: if isValidId(notificationId) && isAdmin();
+    }
+
+    // ============================================================
+    // 6. MARKETING, SETTINGS & REVIEWS
+    // ============================================================
+    match /coupons/{couponCode} {
+      allow read: if true;
+      allow create, update: if isValidId(couponCode) && isAdmin() && isValidCoupon(incoming());
+      allow delete: if isValidId(couponCode) && isAdmin();
+    }
+
+    match /popup_campaigns/{popupId} {
+      allow read: if true;
+      allow create, update: if isValidId(popupId) && isAdmin() && isValidPopup(incoming());
+      allow delete: if isValidId(popupId) && isAdmin();
+    }
+
+    match /settings/{settingId} {
+      allow read: if true;
+      allow create, update, delete: if isValidId(settingId) && isAdmin();
+    }
+
+    match /reviews/{reviewId} {
+      allow read: if true;
+      allow create: if isValidId(reviewId) && isSignedIn() && isValidReview(incoming()) && (
+        isAdmin()
+        || incoming().get('userId', '') == request.auth.uid
+      );
+      allow update: if isValidId(reviewId) && isAdmin() && isValidReview(incoming());
+      allow delete: if isValidId(reviewId) && isAdmin();
+    }
+
+    // ============================================================
+    // 7. PAYMENTS & RIDER LEDGERS / ASSIGNMENTS / ISSUES / AUDIT
+    // ============================================================
+    match /payments/{paymentId} {
+      allow get: if isValidId(paymentId) && (isAdmin() || (isSignedIn() && existing().get('userId', '') == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && existing().get('userId', '') == request.auth.uid);
+      allow create: if isValidId(paymentId) && isSignedIn() && (isAdmin() || incoming().get('userId', '') == request.auth.uid);
+      allow update, delete: if isValidId(paymentId) && isAdmin();
+    }
+
+    match /order_assignments/{assignmentId} {
+      allow get: if isValidId(assignmentId) && (isAdmin() || (isRider() && existing().get('riderId', '') == request.auth.uid));
+      allow list: if isAdmin() || (isRider() && existing().get('riderId', '') == request.auth.uid);
+      allow create: if isValidId(assignmentId) && isAdmin();
+      allow update: if isValidId(assignmentId) && (
+        isAdmin()
+        || (
+          isRider()
+          && existing().get('riderId', '') == request.auth.uid
+          && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'declineReason', 'respondedAt'])
+        )
+      );
+      allow delete: if isValidId(assignmentId) && isAdmin();
+    }
+
+    match /rider_payouts/{payoutId} {
+      allow get: if isValidId(payoutId) && (isAdmin() || (isRider() && existing().get('riderId', '') == request.auth.uid));
+      allow list: if isAdmin() || (isRider() && existing().get('riderId', '') == request.auth.uid);
+      allow create, update, delete: if isValidId(payoutId) && isAdmin();
+    }
+
+    match /rider_cash_deposits/{depositId} {
+      allow get: if isValidId(depositId) && (isAdmin() || (isRider() && existing().get('riderId', '') == request.auth.uid));
+      allow list: if isAdmin() || (isRider() && existing().get('riderId', '') == request.auth.uid);
+      allow create, update, delete: if isValidId(depositId) && isAdmin();
+    }
+
+    match /rider_issues/{issueId} {
+      allow get: if isValidId(issueId) && (isAdmin() || (isRider() && existing().get('riderId', '') == request.auth.uid));
+      allow list: if isAdmin() || (isRider() && existing().get('riderId', '') == request.auth.uid);
+      allow create: if isValidId(issueId) && isValidIssue(incoming()) && (
+        isAdmin()
+        || (isRider() && incoming().get('riderId', '') == request.auth.uid && incoming().get('status', 'open') == 'open')
+      );
+      allow update: if isValidId(issueId) && isAdmin() && isValidIssue(incoming());
+      allow delete: if isValidId(issueId) && isAdmin();
+    }
+
+    match /audit_logs/{logId} {
+      allow read: if isAdmin();
+      allow create: if isValidId(logId) && isAdmin();
+      allow update, delete: if false;
+    }
+
+    // ============================================================
+    // 8. TRAIN DELIVERY, TIFFIN SERVICE, SCHEDULE DELIVERY, REFER & EARN
+    // ============================================================
+    match /train_deliveries/{deliveryId} {
+      allow get: if isValidId(deliveryId) && (
+        isAdmin()
+        || (isSignedIn() && existing().get('userId', '') == request.auth.uid)
+        || (isRider() && existing().get('riderId', '') == request.auth.uid)
+      );
+      allow list: if isAdmin()
+        || (isSignedIn() && existing().get('userId', '') == request.auth.uid)
+        || (isRider() && existing().get('riderId', '') == request.auth.uid);
+      allow create: if isValidId(deliveryId) && isValidTrainDelivery(incoming()) && (
+        isAdmin()
+        || (
+          (incoming().get('userId', null) == null || (isSignedIn() && incoming().get('userId', '') == request.auth.uid))
+          && incoming().get('status', 'PENDING') == 'PENDING'
+          && (!('riderId' in incoming()) || incoming().riderId == null)
+        )
+      );
+      allow update: if isValidId(deliveryId) && isAdmin() && isValidTrainDelivery(incoming());
+      allow delete: if isValidId(deliveryId) && isAdmin();
+    }
+
+    match /tiffin_subscriptions/{subscriptionId} {
+      allow get: if isValidId(subscriptionId) && (
+        isAdmin()
+        || (isSignedIn() && existing().get('userId', '') == request.auth.uid)
+      );
+      allow list: if isAdmin()
+        || (isSignedIn() && existing().get('userId', '') == request.auth.uid);
+      allow create: if isValidId(subscriptionId) && isValidTiffinSubscription(incoming()) && (
+        isAdmin()
+        || (
+          (incoming().get('userId', null) == null || (isSignedIn() && incoming().get('userId', '') == request.auth.uid))
+          && incoming().get('status', 'PENDING') == 'PENDING'
+          && incoming().get('paid', false) == false
+          && incoming().get('paymentStatus', 'PENDING') == 'PENDING'
+        )
+      );
+      allow update: if isValidId(subscriptionId) && isAdmin() && isValidTiffinSubscription(incoming());
+      allow delete: if isValidId(subscriptionId) && isAdmin();
+    }
+
+    match /scheduled_deliveries/{deliveryId} {
+      allow get: if isValidId(deliveryId) && (
+        isAdmin()
+        || (isSignedIn() && existing().get('userId', '') == request.auth.uid)
+        || (isRider() && existing().get('riderId', '') == request.auth.uid)
+      );
+      allow list: if isAdmin()
+        || (isSignedIn() && existing().get('userId', '') == request.auth.uid)
+        || (isRider() && existing().get('riderId', '') == request.auth.uid);
+      allow create: if isValidId(deliveryId) && isValidScheduledDelivery(incoming()) && (
+        isAdmin()
+        || (
+          (incoming().get('userId', null) == null || (isSignedIn() && incoming().get('userId', '') == request.auth.uid))
+          && incoming().get('status', 'PENDING') == 'PENDING'
+          && (!('riderId' in incoming()) || incoming().riderId == null)
+        )
+      );
+      allow update: if isValidId(deliveryId) && isAdmin() && isValidScheduledDelivery(incoming());
+      allow delete: if isValidId(deliveryId) && isAdmin();
+    }
+
+    match /referrals/{referralId} {
+      allow get: if isValidId(referralId) && (
+        isAdmin()
+        || (isSignedIn() && (existing().get('referrerUserId', '') == request.auth.uid || existing().get('referredUserId', '') == request.auth.uid))
+      );
+      allow list: if isAdmin()
+        || (isSignedIn() && (existing().get('referrerUserId', '') == request.auth.uid || existing().get('referredUserId', '') == request.auth.uid));
+      allow create: if isValidId(referralId) && isValidReferral(incoming()) && (
+        isAdmin()
+        || (
+          isSignedIn()
+          && incoming().get('referredUserId', '') == request.auth.uid
+          && incoming().get('status', '') == 'LINKED_PENDING_ORDER'
+        )
+      );
+      allow update: if isValidId(referralId) && isAdmin() && isValidReferral(incoming());
+      allow delete: if isValidId(referralId) && isAdmin();
+    }
+
+    match /coupon_redemptions/{redemptionId} {
+      allow get: if isValidId(redemptionId) && (isAdmin() || (isSignedIn() && existing().get('userId', '') == request.auth.uid));
+      allow list: if isAdmin() || (isSignedIn() && existing().get('userId', '') == request.auth.uid);
+      allow create: if isValidId(redemptionId) && isSignedIn() && (isAdmin() || incoming().get('userId', '') == request.auth.uid);
+      allow update, delete: if isValidId(redemptionId) && isAdmin();
+    }
+  }
+}

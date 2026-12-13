@@ -1,0 +1,446 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Shared directory record for customers, riders, and admin staff.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "maxLength": 128 },
+        "name": { "type": "string", "maxLength": 120 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "email": { "type": "string", "maxLength": 160 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "role": { "type": "string", "enum": ["customer", "rider", "admin", "super_admin", "restaurant_manager", "marketing_lead", "customer_support"] },
+        "staffRole": { "type": "string", "enum": ["super_admin", "restaurant_manager", "marketing_lead", "customer_support"] },
+        "blocked": { "type": "boolean" },
+        "isBlocked": { "type": "boolean" },
+        "referralCode": { "type": "string", "maxLength": 32 },
+        "walletBalancePaise": { "type": "number" },
+        "walletEarnedPaise": { "type": "number" },
+        "referralsCount": { "type": "number" },
+        "referralEarnedPaise": { "type": "number" },
+        "referralRewardPending": { "type": "boolean" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      }
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Menu category synced across Easy Admin and Customer app.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 300 },
+        "imageUrl": { "type": "string", "maxLength": 2000 },
+        "sortOrder": { "type": "number" },
+        "active": { "type": "boolean" },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["name"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Menu item in shared catalogue.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "description": { "type": "string", "maxLength": 1000 },
+        "category": { "type": "string", "maxLength": 80 },
+        "categoryId": { "type": "string", "maxLength": 128 },
+        "imageUrl": { "type": "string", "maxLength": 2000 },
+        "pricePaise": { "type": "number" },
+        "sellingPricePaise": { "type": "number" },
+        "price": { "type": "number" },
+        "sellingPrice": { "type": "number" },
+        "mrp": { "type": "number" },
+        "stock": { "type": "number" },
+        "isVeg": { "type": "boolean" },
+        "isAvailable": { "type": "boolean" }
+      },
+      "required": ["name"]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Shared food delivery order across Customer, Admin, and Rider apps.",
+      "type": "object",
+      "properties": {
+        "orderNumber": { "type": "string", "maxLength": 64 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "customerId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "customerPhone": { "type": "string", "maxLength": 32 },
+        "address": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string" },
+        "paymentMethod": { "type": "string", "enum": ["online", "cod"] },
+        "uiPaymentMethod": { "type": "string", "maxLength": 32 },
+        "paymentStatus": { "type": "string", "enum": ["PENDING", "PAID", "FAILED", "REFUNDED"] },
+        "manualVerificationStatus": { "type": "string", "enum": ["PENDING_VERIFICATION", "SUCCESS", "FAILED"] },
+        "utrNumber": { "type": "string", "pattern": "^[A-Za-z0-9_-]{6,40}$", "maxLength": 40 },
+        "paymentScreenshotUrl": { "type": "string", "maxLength": 500000 },
+        "paymentSubmittedAt": { "type": "string" },
+        "paymentVerifiedAt": { "type": "string" },
+        "paymentVerifiedBy": { "type": "string", "maxLength": 160 },
+        "paymentVerificationNote": { "type": "string", "maxLength": 500 },
+        "cancellationReason": { "type": "string", "maxLength": 500 },
+        "walletUsedPaise": { "type": "number" },
+        "couponCode": { "type": "string", "maxLength": 30 },
+        "paid": { "type": "boolean" },
+        "totalPaise": { "type": "number" },
+        "total": { "type": "number" },
+        "riderId": { "type": "string", "maxLength": 128 },
+        "riderName": { "type": "string", "maxLength": 120 },
+        "riderPhone": { "type": "string", "maxLength": 32 },
+        "deliveryLat": { "type": "number" },
+        "deliveryLng": { "type": "number" },
+        "riderLat": { "type": "number" },
+        "riderLng": { "type": "number" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      }
+    },
+    "Rider": {
+      "title": "Rider",
+      "description": "Delivery partner profile, onboarding status, and live GPS location.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "email": { "type": "string", "maxLength": 160 },
+        "city": { "type": "string", "maxLength": 80 },
+        "status": { "type": "string", "enum": ["pending", "approved", "rejected"] },
+        "online": { "type": "boolean" },
+        "blocked": { "type": "boolean" },
+        "lat": { "type": "number" },
+        "lng": { "type": "number" },
+        "perDeliveryPaise": { "type": "number" }
+      }
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "Admin broadcast or targeted user notification.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "body": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "message": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "audience": { "type": "string", "maxLength": 24 },
+        "targetRole": { "type": "string", "maxLength": 24 },
+        "targetUserId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "type": { "type": "string", "maxLength": 40 },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string" }
+      },
+      "required": ["title"]
+    },
+    "Coupon": {
+      "title": "Coupon",
+      "description": "Promo code managed by Easy Admin.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 2, "maxLength": 30 },
+        "discountType": { "type": "string", "enum": ["percentage", "fixed"] },
+        "discountValue": { "type": "number" },
+        "active": { "type": "boolean" }
+      },
+      "required": ["code", "discountType", "discountValue"]
+    },
+    "PopupCampaign": {
+      "title": "PopupCampaign",
+      "description": "In-app promotional popup campaign.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "tag": { "type": "string", "maxLength": 40 },
+        "description": { "type": "string", "maxLength": 400 },
+        "buttonText": { "type": "string", "maxLength": 60 },
+        "imageUrl": { "type": "string", "maxLength": 2000 },
+        "active": { "type": "boolean" }
+      },
+      "required": ["title"]
+    },
+    "Review": {
+      "title": "Review",
+      "description": "Customer order rating and feedback.",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "rating": { "type": "number" },
+        "comment": { "type": "string", "maxLength": 1000 },
+        "reply": { "type": "string", "maxLength": 500 },
+        "hidden": { "type": "boolean" }
+      },
+      "required": ["rating"]
+    },
+    "Payment": {
+      "title": "Payment",
+      "description": "Payment gateway transaction and refund record.",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string", "maxLength": 128 },
+        "userId": { "type": "string", "maxLength": 128 },
+        "amountPaise": { "type": "number" },
+        "status": { "type": "string", "maxLength": 32 },
+        "refundId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      }
+    },
+    "Setting": {
+      "title": "Setting",
+      "description": "Operational settings (restaurant, riders, referral).",
+      "type": "object",
+      "properties": {
+        "restaurantOpen": { "type": "boolean" },
+        "active": { "type": "boolean" },
+        "rewardPaise": { "type": "number" },
+        "minFirstOrderPaise": { "type": "number" },
+        "maxReferralsPerUser": { "type": "number" },
+        "defaultPaise": { "type": "number" },
+        "offerSeconds": { "type": "number" }
+      }
+    },
+    "OrderAssignment": {
+      "title": "OrderAssignment",
+      "description": "Rider offer and assignment record for an order.",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string", "maxLength": 128 },
+        "riderId": { "type": "string", "maxLength": 128 },
+        "status": { "type": "string" }
+      }
+    },
+    "RiderLedgerEntry": {
+      "title": "RiderLedgerEntry",
+      "description": "Rider payout or COD cash deposit record.",
+      "type": "object",
+      "properties": {
+        "riderId": { "type": "string", "maxLength": 128 },
+        "amountPaise": { "type": "number" },
+        "note": { "type": "string", "maxLength": 500 },
+        "createdAt": { "type": "string" }
+      }
+    },
+    "RiderIssue": {
+      "title": "RiderIssue",
+      "description": "Rider support ticket or issue report.",
+      "type": "object",
+      "properties": {
+        "riderId": { "type": "string", "maxLength": 128 },
+        "riderName": { "type": "string", "maxLength": 120 },
+        "category": { "type": "string", "maxLength": 80 },
+        "description": { "type": "string", "maxLength": 1500 },
+        "resolutionNote": { "type": "string", "maxLength": 500 },
+        "status": { "type": "string", "enum": ["open", "resolved"] }
+      },
+      "required": ["riderId"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable admin audit log entry.",
+      "type": "object",
+      "properties": {
+        "actorId": { "type": "string", "maxLength": 128 },
+        "action": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string" }
+      }
+    },
+    "TrainDelivery": {
+      "title": "TrainDelivery",
+      "description": "Seat-side train delivery booking with PNR, train, station, coach & seat details.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "customerPhone": { "type": "string", "maxLength": 32 },
+        "pnr": { "type": "string", "maxLength": 32 },
+        "trainNumberOrName": { "type": "string", "maxLength": 120 },
+        "stationName": { "type": "string", "maxLength": 120 },
+        "arrivalDate": { "type": "string", "maxLength": 40 },
+        "arrivalTime": { "type": "string", "maxLength": 40 },
+        "arrival": { "type": "string", "maxLength": 100 },
+        "coach": { "type": "string", "maxLength": 24 },
+        "seat": { "type": "string", "maxLength": 24 },
+        "status": { "type": "string", "enum": ["PENDING", "CONFIRMED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED", "CANCELLED"] },
+        "riderId": { "type": "string", "maxLength": 128 },
+        "riderName": { "type": "string", "maxLength": 120 },
+        "riderPhone": { "type": "string", "maxLength": 32 },
+        "adminNote": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      }
+    },
+    "TiffinSubscription": {
+      "title": "TiffinSubscription",
+      "description": "Monthly tiffin meal subscription plan.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "customerPhone": { "type": "string", "maxLength": 32 },
+        "address": { "type": "string", "maxLength": 500 },
+        "planId": { "type": "string", "enum": ["lunch", "dinner", "combo"] },
+        "planName": { "type": "string", "maxLength": 120 },
+        "foodType": { "type": "string", "enum": ["Veg", "Non-Veg"] },
+        "startDate": { "type": "string", "maxLength": 40 },
+        "months": { "type": "number" },
+        "pricePerMonthPaise": { "type": "number" },
+        "totalPaise": { "type": "number" },
+        "totalRupees": { "type": "number" },
+        "paid": { "type": "boolean" },
+        "paymentStatus": { "type": "string", "enum": ["PENDING", "PAID", "REFUNDED"] },
+        "status": { "type": "string", "enum": ["PENDING", "ACTIVE", "PAUSED", "COMPLETED", "CANCELLED"] },
+        "note": { "type": "string", "maxLength": 1000 },
+        "adminNote": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      }
+    },
+    "ScheduledDelivery": {
+      "title": "ScheduledDelivery",
+      "description": "Pre-scheduled meal delivery slot for today or tomorrow.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "customerName": { "type": "string", "maxLength": 120 },
+        "customerPhone": { "type": "string", "maxLength": 32 },
+        "address": { "type": "string", "maxLength": 500 },
+        "scheduledDate": { "type": "string", "maxLength": 40 },
+        "dayLabel": { "type": "string", "enum": ["today", "tomorrow"] },
+        "scheduledTime": { "type": "string", "maxLength": 40 },
+        "itemsSummary": { "type": "string", "maxLength": 1000 },
+        "paymentMethod": { "type": "string", "enum": ["UPI", "Card", "Wallet"] },
+        "paid": { "type": "boolean" },
+        "paymentStatus": { "type": "string", "enum": ["PENDING", "PAID", "REFUNDED"] },
+        "status": { "type": "string", "enum": ["PENDING", "CONFIRMED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED", "CANCELLED"] },
+        "riderId": { "type": "string", "maxLength": 128 },
+        "riderName": { "type": "string", "maxLength": 120 },
+        "riderPhone": { "type": "string", "maxLength": 32 },
+        "note": { "type": "string", "maxLength": 1000 },
+        "adminNote": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      }
+    },
+    "Referral": {
+      "title": "Referral",
+      "description": "Refer & Earn attribution and wallet reward record.",
+      "type": "object",
+      "properties": {
+        "referralCode": { "type": "string", "maxLength": 32 },
+        "referrerUserId": { "type": "string", "maxLength": 128 },
+        "referrerName": { "type": "string", "maxLength": 120 },
+        "referredUserId": { "type": "string", "maxLength": 128 },
+        "referredUserName": { "type": "string", "maxLength": 120 },
+        "referredPhoneMasked": { "type": "string", "maxLength": 32 },
+        "status": { "type": "string", "enum": ["LINKED_PENDING_ORDER", "ORDER_IN_PROGRESS", "CREDITED", "CANCELLED"] },
+        "rewardPaise": { "type": "number" },
+        "qualifyingOrderId": { "type": "string", "maxLength": 128 },
+        "qualifyingOrderNumber": { "type": "string", "maxLength": 64 },
+        "creditedAt": { "type": "string" },
+        "createdAt": { "type": "string" },
+        "updatedAt": { "type": "string" }
+      },
+      "required": ["referredUserId"]
+    },
+    "CouponRedemption": {
+      "title": "CouponRedemption",
+      "description": "Coupon reservation/redemption tracking per user and order.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "maxLength": 128 },
+        "orderId": { "type": "string", "maxLength": 128 },
+        "code": { "type": "string", "maxLength": 30 },
+        "createdAt": { "type": "string" }
+      }
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Shared directory for customers, riders, and admin staff."
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Menu categories."
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Menu products."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/Order" },
+      "description": "Live food delivery orders."
+    },
+    "/riders/{riderId}": {
+      "schema": { "$ref": "#/entities/Rider" },
+      "description": "Delivery partners and live GPS coordinates."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "Push/in-app notifications."
+    },
+    "/coupons/{couponCode}": {
+      "schema": { "$ref": "#/entities/Coupon" },
+      "description": "Promotional discount coupons."
+    },
+    "/popup_campaigns/{popupId}": {
+      "schema": { "$ref": "#/entities/PopupCampaign" },
+      "description": "4:5 popup campaigns."
+    },
+    "/reviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/Review" },
+      "description": "Customer reviews."
+    },
+    "/payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/Payment" },
+      "description": "Gateway payment records."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/Setting" },
+      "description": "System settings docs (restaurant, riders, referral)."
+    },
+    "/order_assignments/{assignmentId}": {
+      "schema": { "$ref": "#/entities/OrderAssignment" },
+      "description": "Rider assignment offers."
+    },
+    "/rider_payouts/{payoutId}": {
+      "schema": { "$ref": "#/entities/RiderLedgerEntry" },
+      "description": "Rider payout ledger."
+    },
+    "/rider_cash_deposits/{depositId}": {
+      "schema": { "$ref": "#/entities/RiderLedgerEntry" },
+      "description": "Rider COD deposit ledger."
+    },
+    "/rider_issues/{issueId}": {
+      "schema": { "$ref": "#/entities/RiderIssue" },
+      "description": "Rider support issues."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable admin action audit trail."
+    },
+    "/train_deliveries/{deliveryId}": {
+      "schema": { "$ref": "#/entities/TrainDelivery" },
+      "description": "Seat-side railway station food delivery bookings."
+    },
+    "/tiffin_subscriptions/{subscriptionId}": {
+      "schema": { "$ref": "#/entities/TiffinSubscription" },
+      "description": "Monthly tiffin meal subscriptions."
+    },
+    "/scheduled_deliveries/{deliveryId}": {
+      "schema": { "$ref": "#/entities/ScheduledDelivery" },
+      "description": "Pre-scheduled time-slot meal deliveries."
+    },
+    "/referrals/{referralId}": {
+      "schema": { "$ref": "#/entities/Referral" },
+      "description": "Refer & Earn tracking and wallet credit records."
+    },
+    "/coupon_redemptions/{redemptionId}": {
+      "schema": { "$ref": "#/entities/CouponRedemption" },
+      "description": "Reserved coupon redemptions for customer orders."
+    }
+  }
+}

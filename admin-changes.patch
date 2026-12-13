@@ -1,0 +1,2697 @@
+--- a/server.ts
++++ b/server.ts
+@@ -22,6 +22,7 @@
+   verifyPassword,
+ } from "./server/crypto";
+ import { db } from "./server/db";
++import { registerRiderOps } from "./server/riders/routes";
+ 
+ const __filename = fileURLToPath(import.meta.url);
+ const __dirname = path.dirname(__filename);
+@@ -431,6 +432,24 @@
+   // Serve uploaded catalogue images
+   app.use("/media", express.static(UPLOAD_DIR, { index: false, maxAge: "7d", immutable: true }));
+ 
++  // Rider operations: applications, assignment, earnings, analytics (all new code lives in server/riders/)
++  registerRiderOps(app, {
++    db,
++    requireAuth,
++    wrap,
++    HttpError,
++    audit,
++    createRateLimiter,
++    hashPassword,
++    encrypt,
++    decrypt,
++    readUserPhone,
++    blindIndex,
++    bus,
++    ORDER_STAFF,
++    OWNER,
++  });
++
+   // ============================================================
+   // CUSTOMER & RIDER AUTH
+   // ============================================================
+--- /dev/null
++++ b/server/riders/schema.ts
+@@ -0,0 +1,184 @@
++// Rider operations: additive database objects only (CREATE ... IF NOT EXISTS).
++// Nothing here alters or drops an existing table, column or row.
++import type Database from "better-sqlite3";
++
++const NOW = `strftime('%Y-%m-%dT%H:%M:%fZ', 'now')`;
++
++export const RIDER_SCHEMA_SQL = `
++  -- Application + profile. A rider applicant is first created with role 'customer'
++  -- (no rider powers). Approval flips users.role to 'rider'.
++  CREATE TABLE IF NOT EXISTS rider_profiles (
++    user_id            TEXT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
++    status             TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),
++    email              TEXT,
++    city               TEXT NOT NULL DEFAULT '',
++    vehicle_type       TEXT NOT NULL DEFAULT '',
++    vehicle_model      TEXT NOT NULL DEFAULT '',
++    vehicle_number     TEXT NOT NULL DEFAULT '',
++    license_number     TEXT NOT NULL DEFAULT '',
++    zones              TEXT NOT NULL DEFAULT '[]',
++    per_delivery_paise INTEGER NOT NULL DEFAULT 0 CHECK (per_delivery_paise >= 0),
++    reject_reason      TEXT,
++    reviewed_by        TEXT REFERENCES users(id),
++    reviewed_at        TEXT,
++    applied_at         TEXT NOT NULL DEFAULT (${NOW})
++  );
++
++  -- Admin -> rider order offers. History is kept (declined / expired rows stay).
++  CREATE TABLE IF NOT EXISTS order_assignments (
++    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
++    order_id           TEXT NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
++    rider_id           TEXT NOT NULL REFERENCES users(id),
++    assigned_by        TEXT REFERENCES users(id),
++    status             TEXT NOT NULL DEFAULT 'offered'
++                       CHECK (status IN ('offered','accepted','declined','expired','cancelled','completed')),
++    rider_amount_paise INTEGER NOT NULL DEFAULT 0 CHECK (rider_amount_paise >= 0),
++    decline_reason     TEXT,
++    offered_at         TEXT NOT NULL DEFAULT (${NOW}),
++    expires_at         TEXT NOT NULL,
++    responded_at       TEXT,
++    picked_up_at       TEXT,
++    delivered_at       TEXT
++  );
++  CREATE UNIQUE INDEX IF NOT EXISTS one_live_assignment_per_order
++    ON order_assignments (order_id) WHERE status IN ('offered','accepted');
++  CREATE INDEX IF NOT EXISTS assignments_rider ON order_assignments (rider_id, status);
++
++  -- One row per delivered order: what the rider earned and the cash they collected.
++  CREATE TABLE IF NOT EXISTS rider_earnings (
++    order_id            TEXT PRIMARY KEY REFERENCES orders(id),
++    rider_id            TEXT NOT NULL REFERENCES users(id),
++    amount_paise        INTEGER NOT NULL DEFAULT 0,
++    cod_collected_paise INTEGER NOT NULL DEFAULT 0,
++    delivered_at        TEXT NOT NULL
++  );
++  CREATE INDEX IF NOT EXISTS earnings_rider ON rider_earnings (rider_id, delivered_at);
++
++  -- Online / offline history (fed by triggers on the existing heartbeat update).
++  CREATE TABLE IF NOT EXISTS rider_sessions (
++    id           INTEGER PRIMARY KEY AUTOINCREMENT,
++    rider_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
++    started_at   TEXT NOT NULL,
++    last_ping_at TEXT NOT NULL,
++    ended_at     TEXT
++  );
++  CREATE INDEX IF NOT EXISTS sessions_rider ON rider_sessions (rider_id, started_at);
++
++  -- Money the owner pays to the rider, and cash the rider hands back to the owner.
++  CREATE TABLE IF NOT EXISTS rider_payouts (
++    id           INTEGER PRIMARY KEY AUTOINCREMENT,
++    rider_id     TEXT NOT NULL REFERENCES users(id),
++    amount_paise INTEGER NOT NULL CHECK (amount_paise > 0),
++    note         TEXT NOT NULL DEFAULT '',
++    paid_by      TEXT REFERENCES users(id),
++    paid_at      TEXT NOT NULL DEFAULT (${NOW})
++  );
++  CREATE TABLE IF NOT EXISTS rider_cash_deposits (
++    id           INTEGER PRIMARY KEY AUTOINCREMENT,
++    rider_id     TEXT NOT NULL REFERENCES users(id),
++    amount_paise INTEGER NOT NULL CHECK (amount_paise > 0),
++    note         TEXT NOT NULL DEFAULT '',
++    received_by  TEXT REFERENCES users(id),
++    received_at  TEXT NOT NULL DEFAULT (${NOW})
++  );
++  CREATE INDEX IF NOT EXISTS payouts_rider ON rider_payouts (rider_id, paid_at);
++  CREATE INDEX IF NOT EXISTS deposits_rider ON rider_cash_deposits (rider_id, received_at);
++
++  -- Where the rider wants to be paid (value is encrypted like phone numbers).
++  CREATE TABLE IF NOT EXISTS rider_payment_methods (
++    id          TEXT PRIMARY KEY,
++    rider_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
++    type        TEXT NOT NULL CHECK (type IN ('upi','bank')),
++    value_enc   TEXT NOT NULL,
++    ifsc        TEXT,
++    holder_name TEXT,
++    label       TEXT NOT NULL DEFAULT '',
++    created_at  TEXT NOT NULL DEFAULT (${NOW})
++  );
++
++  -- "Report an issue" from the rider app.
++  CREATE TABLE IF NOT EXISTS rider_issues (
++    id              TEXT PRIMARY KEY,
++    rider_id        TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
++    category        TEXT NOT NULL,
++    description     TEXT NOT NULL,
++    status          TEXT NOT NULL DEFAULT 'open' CHECK (status IN ('open','resolved')),
++    resolution_note TEXT,
++    resolved_by     TEXT REFERENCES users(id),
++    resolved_at     TEXT,
++    created_at      TEXT NOT NULL DEFAULT (${NOW})
++  );
++
++  -- Riders that staff already created (Staff page) count as approved.
++  INSERT OR IGNORE INTO rider_profiles (user_id, status)
++    SELECT id, 'approved' FROM users WHERE role = 'rider';
++
++  CREATE TRIGGER IF NOT EXISTS trg_rider_profile_on_create
++  AFTER INSERT ON users WHEN NEW.role = 'rider'
++  BEGIN
++    INSERT OR IGNORE INTO rider_profiles (user_id, status) VALUES (NEW.id, 'approved');
++  END;
++
++  -- Delivered -> record earnings + cash collected, and close the assignment.
++  CREATE TRIGGER IF NOT EXISTS trg_rider_delivered
++  AFTER UPDATE OF status ON orders
++  WHEN NEW.status = 'delivered' AND OLD.status <> 'delivered' AND NEW.rider_id IS NOT NULL
++  BEGIN
++    INSERT OR IGNORE INTO rider_earnings (order_id, rider_id, amount_paise, cod_collected_paise, delivered_at)
++    VALUES (
++      NEW.id,
++      NEW.rider_id,
++      COALESCE(
++        (SELECT NULLIF(rider_amount_paise, 0) FROM order_assignments
++          WHERE order_id = NEW.id AND rider_id = NEW.rider_id AND status = 'accepted'
++          ORDER BY id DESC LIMIT 1),
++        (SELECT NULLIF(per_delivery_paise, 0) FROM rider_profiles WHERE user_id = NEW.rider_id),
++        (SELECT CAST(value AS INTEGER) FROM settings WHERE key = 'riderDefaultPaise'),
++        0
++      ),
++      CASE WHEN NEW.payment_method = 'cod' THEN NEW.total_paise ELSE 0 END,
++      ${NOW}
++    );
++    UPDATE order_assignments SET status = 'completed', delivered_at = ${NOW}
++      WHERE order_id = NEW.id AND status = 'accepted';
++  END;
++
++  CREATE TRIGGER IF NOT EXISTS trg_rider_pickup
++  AFTER UPDATE OF status ON orders
++  WHEN NEW.status = 'out_for_delivery' AND OLD.status <> 'out_for_delivery'
++  BEGIN
++    UPDATE order_assignments
++      SET status = 'accepted', picked_up_at = ${NOW}, responded_at = COALESCE(responded_at, ${NOW})
++      WHERE order_id = NEW.id AND rider_id = NEW.rider_id AND status IN ('offered','accepted');
++  END;
++
++  CREATE TRIGGER IF NOT EXISTS trg_rider_order_cancelled
++  AFTER UPDATE OF status ON orders
++  WHEN NEW.status IN ('cancelled','failed')
++  BEGIN
++    UPDATE order_assignments SET status = 'cancelled'
++      WHERE order_id = NEW.id AND status IN ('offered','accepted');
++  END;
++
++  -- Online / offline history, driven by the existing heartbeat UPDATE on users.
++  CREATE TRIGGER IF NOT EXISTS trg_rider_presence
++  AFTER UPDATE OF is_online, last_seen_at ON users
++  WHEN NEW.role = 'rider'
++  BEGIN
++    UPDATE rider_sessions SET ended_at = last_ping_at
++      WHERE rider_id = NEW.id AND ended_at IS NULL
++        AND last_ping_at < strftime('%Y-%m-%dT%H:%M:%fZ', 'now', '-5 minutes');
++    UPDATE rider_sessions SET ended_at = ${NOW}
++      WHERE rider_id = NEW.id AND ended_at IS NULL AND NEW.is_online = 0;
++    INSERT INTO rider_sessions (rider_id, started_at, last_ping_at)
++      SELECT NEW.id, ${NOW}, ${NOW}
++      WHERE NEW.is_online = 1
++        AND NOT EXISTS (SELECT 1 FROM rider_sessions WHERE rider_id = NEW.id AND ended_at IS NULL);
++    UPDATE rider_sessions SET last_ping_at = ${NOW}
++      WHERE rider_id = NEW.id AND ended_at IS NULL AND NEW.is_online = 1;
++  END;
++`;
++
++export function initRiderSchema(db: Database.Database) {
++  db.exec(RIDER_SCHEMA_SQL);
++}
+--- /dev/null
++++ b/server/riders/routes.ts
+@@ -0,0 +1,1234 @@
++// Rider operations for the Easy Eats admin server.
++// Adds: rider applications + approval, admin -> rider order assignment, rider earnings / payouts /
++// cash deposits, online-offline history, rider analytics, and the rider-app endpoints that feed them.
++// Everything is mounted by ONE call from server.ts: registerRiderOps(app, deps).
++// Existing routes and tables are not modified; pickup/delivery keep using the existing
++// PATCH /orders/:id/status and POST /orders/:id/deliver endpoints.
++import crypto from "crypto";
++import type { EventEmitter } from "events";
++import express, { Router, type NextFunction, type Request, type Response } from "express";
++import { z } from "zod";
++import { initRiderSchema } from "./schema";
++
++export interface RiderDeps {
++  db: any; // better-sqlite3 Database
++  requireAuth: (...roles: any[]) => any;
++  wrap: (fn: (req: any, res: Response, next: NextFunction) => any) => any;
++  HttpError: new (status: number, message: string) => Error;
++  audit: (req: Request | null, userId: string | null | undefined, action: string, detail?: Record<string, unknown>) => void;
++  createRateLimiter: (windowMs: number, limit: number) => any;
++  hashPassword: (pw: string) => Promise<string>;
++  encrypt: (s: string) => string;
++  decrypt: (s: string) => string;
++  readUserPhone: (u: any) => string;
++  blindIndex: (s: string) => string;
++  bus: EventEmitter;
++  ORDER_STAFF: readonly string[];
++  OWNER: readonly string[];
++}
++
++const MIN = 60_000;
++const DAY = 86_400_000;
++const ONLINE_FRESH_MS = 3 * MIN; // heartbeat older than this = treated as offline
++
++const UUID = z.string().uuid();
++const Paise = z.number().int().min(0).max(5_000_000);
++const iso = () => new Date().toISOString();
++
++export function registerRiderOps(app: express.Express, d: RiderDeps) {
++  const { db, requireAuth, wrap, HttpError, audit, bus, ORDER_STAFF, OWNER } = d;
++  initRiderSchema(db);
++
++  // ---------------------------------------------------------------- helpers
++  const getSetting = (key: string): string | null => {
++    const r = db.prepare("SELECT value FROM settings WHERE key = ?").get(key) as { value: string } | undefined;
++    return r ? r.value : null;
++  };
++  const offerSeconds = () => {
++    const n = Number(getSetting("riderOfferSeconds"));
++    return Number.isFinite(n) && n >= 15 && n <= 900 ? Math.floor(n) : 60;
++  };
++  const defaultRatePaise = () => {
++    const n = Number(getSetting("riderDefaultPaise"));
++    return Number.isFinite(n) && n >= 0 ? Math.floor(n) : 0;
++  };
++  const rateFor = (riderId: string) => {
++    const p = db.prepare("SELECT per_delivery_paise FROM rider_profiles WHERE user_id = ?").get(riderId) as
++      | { per_delivery_paise: number }
++      | undefined;
++    return p && p.per_delivery_paise > 0 ? p.per_delivery_paise : defaultRatePaise();
++  };
++
++  function normalizePhone(raw: string): string {
++    const digits = String(raw).replace(/\D/g, "");
++    if (/^[6-9]\d{9}$/.test(digits)) return digits;
++    if (digits.length === 12 && digits.startsWith("91") && /^[6-9]\d{9}$/.test(digits.slice(2))) return digits.slice(2);
++    throw new HttpError(400, "Enter a 10-digit Indian mobile number");
++  }
++  const shortId = (id: string) => id.slice(0, 8);
++  const parseZones = (raw: string | null | undefined): string[] => {
++    try {
++      const v = JSON.parse(raw || "[]");
++      return Array.isArray(v) ? v.filter((x) => typeof x === "string") : [];
++    } catch {
++      return [];
++    }
++  };
++  const isFresh = (lastSeen: string | null | undefined) =>
++    !!lastSeen && Date.now() - new Date(lastSeen).getTime() <= ONLINE_FRESH_MS;
++
++  function dateRange(q: { from?: string; to?: string }, defaultDays = 7) {
++    const to = q.to ? new Date(q.to) : new Date();
++    const from = q.from ? new Date(q.from) : new Date(to.getTime() - defaultDays * DAY);
++    if (isNaN(from.getTime()) || isNaN(to.getTime()) || from >= to) throw new HttpError(400, "Invalid date range");
++    if (to.getTime() - from.getTime() > 400 * DAY) throw new HttpError(400, "Date range too long");
++    return { from: from.toISOString(), to: to.toISOString() };
++  }
++  // tz = minutes east of UTC (IST = 330)
++  const tzOf = (v: unknown) => {
++    const n = Number(v);
++    return Number.isFinite(n) && Math.abs(n) <= 840 ? Math.trunc(n) : 330;
++  };
++  const startOfLocalDay = (tz: number, daysBack = 0) => {
++    const local = Date.now() + tz * MIN;
++    return new Date(Math.floor(local / DAY) * DAY - daysBack * DAY - tz * MIN).toISOString();
++  };
++  const startOfLocalMonth = (tz: number) => {
++    const l = new Date(Date.now() + tz * MIN);
++    return new Date(Date.UTC(l.getUTCFullYear(), l.getUTCMonth(), 1) - tz * MIN).toISOString();
++  };
++  const rangeFor = (name: string, tz: number) => {
++    const from = name === "month" ? startOfLocalMonth(tz) : startOfLocalDay(tz, name === "week" ? 6 : 0);
++    return { from, to: new Date(Date.now() + MIN).toISOString() };
++  };
++
++  // Online time per rider inside [from, to), from the session history.
++  function onlineMsByRider(from: string, to: string, riderId?: string): Map<string, number> {
++    const rows = db
++      .prepare(
++        `SELECT rider_id, started_at, last_ping_at, ended_at FROM rider_sessions
++         WHERE started_at < ? AND COALESCE(ended_at, last_ping_at) >= ? ${riderId ? "AND rider_id = ?" : ""}`
++      )
++      .all(...(riderId ? [to, from, riderId] : [to, from])) as Record<string, string>[];
++    const fromMs = Date.parse(from);
++    const toMs = Date.parse(to);
++    const nowMs = Date.now();
++    const out = new Map<string, number>();
++    for (const r of rows) {
++      const start = Math.max(Date.parse(r.started_at), fromMs);
++      let endMs: number;
++      if (r.ended_at) endMs = Date.parse(r.ended_at);
++      else if (nowMs - Date.parse(r.last_ping_at) <= ONLINE_FRESH_MS) endMs = nowMs;
++      else endMs = Date.parse(r.last_ping_at);
++      const end = Math.min(endMs, toMs);
++      if (end > start) out.set(r.rider_id, (out.get(r.rider_id) || 0) + (end - start));
++    }
++    return out;
++  }
++  const minutes = (ms: number) => Math.round(ms / MIN);
++
++  function balances(riderId: string) {
++    const e = db
++      .prepare("SELECT COALESCE(SUM(amount_paise),0) AS earned, COALESCE(SUM(cod_collected_paise),0) AS cod FROM rider_earnings WHERE rider_id = ?")
++      .get(riderId) as { earned: number; cod: number };
++    const p = db.prepare("SELECT COALESCE(SUM(amount_paise),0) AS s FROM rider_payouts WHERE rider_id = ?").get(riderId) as { s: number };
++    const c = db.prepare("SELECT COALESCE(SUM(amount_paise),0) AS s FROM rider_cash_deposits WHERE rider_id = ?").get(riderId) as { s: number };
++    return {
++      earnedPaise: e.earned,
++      paidPaise: p.s,
++      balanceDuePaise: e.earned - p.s,
++      codCollectedPaise: e.cod,
++      depositedPaise: c.s,
++      cashInHandPaise: e.cod - c.s,
++    };
++  }
++
++  function ratingFor(riderId: string) {
++    const r = db
++      .prepare(
++        `SELECT ROUND(AVG(r.rating), 2) AS avg, COUNT(*) AS n FROM reviews r
++         JOIN orders o ON o.id = r.order_id WHERE o.rider_id = ? AND r.hidden = 0`
++      )
++      .get(riderId) as { avg: number | null; n: number };
++    return { rating: r.n ? Number(r.avg) : null, ratingCount: r.n };
++  }
++
++  // Release an order from a rider (only while the order is still before pickup).
++  function releaseOrder(orderId: string, riderId: string) {
++    db.prepare("UPDATE orders SET rider_id = NULL WHERE id = ? AND rider_id = ? AND status IN ('accepted','preparing')").run(orderId, riderId);
++  }
++  function emitOrder(orderId: string) {
++    const o = db.prepare("SELECT status FROM orders WHERE id = ?").get(orderId) as { status: string } | undefined;
++    if (o) bus.emit("order_status", { id: orderId, to: o.status });
++  }
++
++  // Offers nobody answered in time go back to the pool.
++  function sweepExpired() {
++    const now = iso();
++    const rows = db.prepare("SELECT id, order_id, rider_id FROM order_assignments WHERE status = 'offered' AND expires_at < ?").all(now) as {
++      id: number;
++      order_id: string;
++      rider_id: string;
++    }[];
++    if (!rows.length) return;
++    db.transaction(() => {
++      for (const r of rows) {
++        const ch = db.prepare("UPDATE order_assignments SET status = 'expired', responded_at = ? WHERE id = ? AND status = 'offered'").run(now, r.id);
++        if (ch.changes) releaseOrder(r.order_id, r.rider_id);
++      }
++    })();
++    for (const r of rows) emitOrder(r.order_id);
++  }
++  const sweepTimer = setInterval(() => {
++    try {
++      sweepExpired();
++    } catch {
++      /* never crash the server from a background sweep */
++    }
++  }, 15_000);
++  sweepTimer.unref?.();
++
++  function riderCard(orderId: string, riderId: string, reveal: boolean) {
++    const o = db
++      .prepare(
++        `SELECT o.id, o.status, o.payment_method, o.total_paise, o.address_enc, o.user_id, u.name AS customer_name, u.phone AS customer_phone, u.phone_enc AS customer_phone_enc
++         FROM orders o JOIN users u ON u.id = o.user_id WHERE o.id = ?`
++      )
++      .get(orderId) as Record<string, any> | undefined;
++    if (!o) return null;
++    const a = db
++      .prepare(
++        `SELECT status, rider_amount_paise, offered_at, expires_at FROM order_assignments
++         WHERE order_id = ? AND rider_id = ? AND status IN ('offered','accepted') ORDER BY id DESC LIMIT 1`
++      )
++      .get(orderId, riderId) as Record<string, any> | undefined;
++    const items = db.prepare("SELECT name, qty FROM order_items WHERE order_id = ?").all(orderId) as { name: string; qty: number }[];
++    const cod = o.payment_method === "cod";
++    const card: Record<string, any> = {
++      orderId: o.id,
++      shortId: shortId(o.id),
++      orderStatus: o.status,
++      stage: o.status === "out_for_delivery" ? "delivering" : "picking_up",
++      readyForPickup: o.status === "preparing" || o.status === "out_for_delivery",
++      restaurant: {
++        name: getSetting("restaurantName") || "Restaurant",
++        address: getSetting("restaurantAddress") || "",
++        phone: getSetting("restaurantPhone") || "",
++      },
++      items,
++      paymentType: cod ? "Cash" : "Prepaid",
++      totalPaise: o.total_paise,
++      collectCashPaise: cod ? o.total_paise : 0,
++      riderAmountPaise: a ? a.rider_amount_paise : 0,
++      assignmentStatus: a ? a.status : null,
++      offeredAt: a ? a.offered_at : null,
++      expiresAt: a ? a.expires_at : null,
++      secondsLeft: a && a.status === "offered" ? Math.max(0, Math.ceil((Date.parse(a.expires_at) - Date.now()) / 1000)) : 0,
++    };
++    if (reveal) {
++      card.customer = {
++        name: o.customer_name,
++        phone: d.readUserPhone({ phone: o.customer_phone, phone_enc: o.customer_phone_enc }),
++        address: d.decrypt(o.address_enc),
++      };
++    }
++    return card;
++  }
++
++  // ---------------------------------------------------------------- CORS (rider/customer API only)
++  const allowedOrigins = (process.env.RIDER_APP_ORIGINS || "")
++    .split(",")
++    .map((s) => s.trim())
++    .filter(Boolean);
++  app.use(["/rider", "/auth", "/orders", "/devices", "/menu"], (req: Request, res: Response, next: NextFunction) => {
++    const origin = req.get("origin");
++    if (origin) {
++      // Bearer tokens only (no cookies), so a wildcard is safe unless you restrict origins in .env.
++      if (!allowedOrigins.length) res.setHeader("Access-Control-Allow-Origin", "*");
++      else if (allowedOrigins.includes(origin)) {
++        res.setHeader("Access-Control-Allow-Origin", origin);
++        res.setHeader("Vary", "Origin");
++      }
++      res.setHeader("Access-Control-Allow-Methods", "GET,POST,PUT,PATCH,DELETE,OPTIONS");
++      res.setHeader("Access-Control-Allow-Headers", "Authorization,Content-Type,Idempotency-Key");
++      res.setHeader("Access-Control-Max-Age", "600");
++    }
++    if (req.method === "OPTIONS") return res.sendStatus(204);
++    next();
++  });
++
++  const router = Router();
++  const riderLimiter = d.createRateLimiter(60_000, 240);
++  const applyLimiter = d.createRateLimiter(60 * MIN, 10);
++  router.use("/rider", riderLimiter);
++
++  // ================================================================
++  // RIDER APP: application, profile
++  // ================================================================
++  const ApplySchema = z.object({
++      name: z.string().trim().min(2).max(60),
++      phone: z.string().trim().min(10).max(20),
++      password: z.string().min(10).max(72),
++      email: z.string().trim().max(120).optional(),
++      city: z.string().trim().max(60).default(""),
++      zones: z.array(z.string().trim().min(1).max(40)).max(20).default([]),
++      vehicleType: z.string().trim().max(40).default(""),
++      vehicleModel: z.string().trim().max(60).default(""),
++      vehicleNumber: z.string().trim().max(20).default(""),
++      licenseNumber: z.string().trim().max(30).default(""),
++    });
++
++  router.post(
++    "/rider/apply",
++    applyLimiter,
++    wrap(async (req, res) => {
++      const b = ApplySchema.parse(req.body);
++      if (b.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(b.email)) throw new HttpError(400, "Enter a valid email address");
++      const phone = normalizePhone(b.phone);
++      const exists = db
++        .prepare("SELECT 1 AS x FROM users WHERE phone = ? OR phone_hash = ? OR phone_hash = ?")
++        .get(phone, phone, d.blindIndex(phone));
++      if (exists) throw new HttpError(409, "That mobile number is already registered");
++      const id = crypto.randomUUID();
++      const pwHash = await d.hashPassword(b.password);
++      try {
++        db.transaction(() => {
++          // role stays 'customer' until an admin approves: no rider powers while pending.
++          db.prepare("INSERT INTO users (id, name, phone, phone_enc, phone_hash, password_hash, role) VALUES (?, ?, ?, ?, ?, ?, 'customer')").run(
++            id,
++            b.name,
++            phone,
++            phone,
++            phone,
++            pwHash
++          );
++          db.prepare(
++            `INSERT INTO rider_profiles (user_id, status, email, city, vehicle_type, vehicle_model, vehicle_number, license_number, zones)
++             VALUES (?, 'pending', ?, ?, ?, ?, ?, ?, ?)`
++          ).run(id, b.email || null, b.city, b.vehicleType, b.vehicleModel, b.vehicleNumber, b.licenseNumber, JSON.stringify(b.zones));
++        })();
++      } catch {
++        throw new HttpError(409, "That mobile number is already registered");
++      }
++      audit(req, id, "rider_applied", { userId: id });
++      res.status(201).json({ status: "pending" });
++    })
++  );
++
++  function meView(userId: string) {
++    const u = db.prepare("SELECT id, name, role, phone, phone_enc, is_online, last_seen_at FROM users WHERE id = ?").get(userId) as Record<string, any>;
++    const p = db.prepare("SELECT * FROM rider_profiles WHERE user_id = ?").get(userId) as Record<string, any> | undefined;
++    if (!p) return null;
++    const status = u.role === "rider" ? "approved" : p.status;
++    return {
++      id: u.id,
++      name: u.name,
++      phone: d.readUserPhone(u),
++      email: p.email || "",
++      status,
++      rejectReason: status === "rejected" ? p.reject_reason || "" : "",
++      city: p.city,
++      vehicle: { type: p.vehicle_type, model: p.vehicle_model, number: p.vehicle_number, license: p.license_number },
++      zones: parseZones(p.zones),
++      perDeliveryPaise: p.per_delivery_paise > 0 ? p.per_delivery_paise : defaultRatePaise(),
++      isOnline: Boolean(u.is_online) && isFresh(u.last_seen_at),
++    };
++  }
++
++  router.get(
++    "/rider/me",
++    requireAuth("customer", "rider"),
++    wrap(async (req, res) => {
++      const v = meView(req.user.id);
++      if (!v) throw new HttpError(404, "This account is not a rider account");
++      res.json(v);
++    })
++  );
++
++  const ProfileUpdate = z.object({
++    name: z.string().trim().min(2).max(60).optional(),
++    email: z.string().trim().max(120).optional(),
++    city: z.string().trim().max(60).optional(),
++    zones: z.array(z.string().trim().min(1).max(40)).max(20).optional(),
++    vehicleType: z.string().trim().max(40).optional(),
++    vehicleModel: z.string().trim().max(60).optional(),
++    vehicleNumber: z.string().trim().max(20).optional(),
++    licenseNumber: z.string().trim().max(30).optional(),
++  });
++  function applyProfileUpdate(userId: string, b: z.infer<typeof ProfileUpdate>) {
++    if (b.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(b.email)) throw new HttpError(400, "Enter a valid email address");
++    const cur = db.prepare("SELECT * FROM rider_profiles WHERE user_id = ?").get(userId) as Record<string, any>;
++    db.transaction(() => {
++      if (b.name) db.prepare("UPDATE users SET name = ? WHERE id = ?").run(b.name, userId);
++      db.prepare(
++        `UPDATE rider_profiles SET email = ?, city = ?, zones = ?, vehicle_type = ?, vehicle_model = ?, vehicle_number = ?, license_number = ? WHERE user_id = ?`
++      ).run(
++        b.email !== undefined ? b.email || null : cur.email,
++        b.city ?? cur.city,
++        b.zones ? JSON.stringify(b.zones) : cur.zones,
++        b.vehicleType ?? cur.vehicle_type,
++        b.vehicleModel ?? cur.vehicle_model,
++        b.vehicleNumber ?? cur.vehicle_number,
++        b.licenseNumber ?? cur.license_number,
++        userId
++      );
++    })();
++  }
++
++  router.patch(
++    "/rider/me",
++    requireAuth("rider"),
++    wrap(async (req, res) => {
++      const b = ProfileUpdate.parse(req.body);
++      if (!db.prepare("SELECT 1 AS x FROM rider_profiles WHERE user_id = ?").get(req.user.id)) throw new HttpError(404, "Rider profile not found");
++      applyProfileUpdate(req.user.id, b);
++      res.json(meView(req.user.id));
++    })
++  );
++
++  // A rejected applicant can fix their details and apply again.
++  router.put(
++    "/rider/application",
++    requireAuth("customer"),
++    wrap(async (req, res) => {
++      const b = ProfileUpdate.parse(req.body);
++      const p = db.prepare("SELECT status FROM rider_profiles WHERE user_id = ?").get(req.user.id) as { status: string } | undefined;
++      if (!p) throw new HttpError(404, "No rider application found");
++      if (p.status !== "rejected") throw new HttpError(409, "Your application is not rejected");
++      applyProfileUpdate(req.user.id, b);
++      db.prepare("UPDATE rider_profiles SET status = 'pending', reject_reason = NULL, reviewed_by = NULL, reviewed_at = NULL WHERE user_id = ?").run(req.user.id);
++      audit(req, req.user.id, "rider_reapplied", { userId: req.user.id });
++      res.json(meView(req.user.id));
++    })
++  );
++
++  // ================================================================
++  // RIDER APP: today's numbers, history, earnings
++  // ================================================================
++  router.get(
++    "/rider/summary",
++    requireAuth("rider"),
++    wrap(async (req, res) => {
++      const tz = tzOf(req.query.tz);
++      const today = rangeFor("today", tz);
++      const week = rangeFor("week", tz);
++      const t = db
++        .prepare(
++          `SELECT COUNT(*) AS n, COALESCE(SUM(e.amount_paise),0) AS earned, COALESCE(SUM(o.total_paise),0) AS collection
++           FROM rider_earnings e JOIN orders o ON o.id = e.order_id
++           WHERE e.rider_id = ? AND e.delivered_at >= ? AND e.delivered_at < ?`
++        )
++        .get(req.user.id, today.from, today.to) as { n: number; earned: number; collection: number };
++      const w = db
++        .prepare("SELECT COALESCE(SUM(amount_paise),0) AS earned, COUNT(*) AS n FROM rider_earnings WHERE rider_id = ? AND delivered_at >= ? AND delivered_at < ?")
++        .get(req.user.id, week.from, week.to) as { earned: number; n: number };
++      const online = onlineMsByRider(today.from, today.to, req.user.id).get(req.user.id) || 0;
++      const bal = balances(req.user.id);
++      const r = ratingFor(req.user.id);
++      res.json({
++        earningsPaise: t.earned,
++        deliveries: t.n,
++        totalCollectionPaise: t.collection,
++        onlineMinutes: minutes(online),
++        rating: r.rating,
++        ratingCount: r.ratingCount,
++        weekEarningsPaise: w.earned,
++        weekDeliveries: w.n,
++        cashInHandPaise: bal.cashInHandPaise,
++        balanceDuePaise: bal.balanceDuePaise,
++      });
++    })
++  );
++
++  router.get(
++    "/rider/history",
++    requireAuth("rider"),
++    wrap(async (req, res) => {
++      const q = z.object({ range: z.enum(["today", "week", "month"]).default("today"), tz: z.any().optional() }).parse(req.query);
++      const r = rangeFor(q.range, tzOf(q.tz));
++      const rows = db
++        .prepare(
++          `SELECT e.order_id, e.amount_paise, e.cod_collected_paise, e.delivered_at, o.total_paise, o.payment_method
++           FROM rider_earnings e JOIN orders o ON o.id = e.order_id
++           WHERE e.rider_id = ? AND e.delivered_at >= ? AND e.delivered_at < ?
++           ORDER BY e.delivered_at DESC LIMIT 200`
++        )
++        .all(req.user.id, r.from, r.to) as Record<string, any>[];
++      res.json({
++        restaurant: getSetting("restaurantName") || "Restaurant",
++        items: rows.map((x) => ({
++          orderId: x.order_id,
++          shortId: shortId(x.order_id),
++          deliveredAt: x.delivered_at,
++          totalPaise: x.total_paise,
++          earningPaise: x.amount_paise,
++          paymentType: x.payment_method === "cod" ? "Cash" : "Prepaid",
++          cashCollected: x.payment_method === "cod" && x.cod_collected_paise > 0,
++        })),
++      });
++    })
++  );
++
++  router.get(
++    "/rider/earnings",
++    requireAuth("rider"),
++    wrap(async (req, res) => {
++      const tz = tzOf(req.query.tz);
++      const week = rangeFor("week", tz);
++      const bal = balances(req.user.id);
++      const w = db
++        .prepare("SELECT COALESCE(SUM(amount_paise),0) AS earned, COUNT(*) AS n FROM rider_earnings WHERE rider_id = ? AND delivered_at >= ? AND delivered_at < ?")
++        .get(req.user.id, week.from, week.to) as { earned: number; n: number };
++      const earned = db
++        .prepare("SELECT order_id, amount_paise, delivered_at FROM rider_earnings WHERE rider_id = ? ORDER BY delivered_at DESC LIMIT 50")
++        .all(req.user.id) as Record<string, any>[];
++      const paid = db
++        .prepare("SELECT amount_paise, note, paid_at FROM rider_payouts WHERE rider_id = ? ORDER BY paid_at DESC LIMIT 50")
++        .all(req.user.id) as Record<string, any>[];
++      const transactions = [
++        ...earned.map((e) => ({ type: "earning", at: e.delivered_at, amountPaise: e.amount_paise, ref: shortId(e.order_id), note: "" })),
++        ...paid.map((p) => ({ type: "payout", at: p.paid_at, amountPaise: p.amount_paise, ref: "", note: p.note })),
++      ]
++        .sort((a, b) => (a.at < b.at ? 1 : -1))
++        .slice(0, 60);
++      res.json({ ...bal, weekEarningsPaise: w.earned, weekDeliveries: w.n, transactions });
++    })
++  );
++
++  // ================================================================
++  // RIDER APP: assigned orders (offers + the active delivery)
++  // ================================================================
++  router.get(
++    "/rider/assignments",
++    requireAuth("rider"),
++    wrap(async (req, res) => {
++      sweepExpired();
++      const rows = db
++        .prepare(
++          `SELECT a.order_id, a.status FROM order_assignments a JOIN orders o ON o.id = a.order_id
++           WHERE a.rider_id = ? AND a.status IN ('offered','accepted') AND o.status IN ('accepted','preparing','out_for_delivery')
++           ORDER BY a.id`
++        )
++        .all(req.user.id) as { order_id: string; status: string }[];
++      const offers = rows.filter((r) => r.status === "offered").map((r) => riderCard(r.order_id, req.user.id, false));
++      const activeRow = rows.find((r) => r.status === "accepted");
++      res.json({ offers, active: activeRow ? riderCard(activeRow.order_id, req.user.id, true) : null });
++    })
++  );
++
++  router.post(
++    "/rider/assignments/:orderId/accept",
++    requireAuth("rider"),
++    wrap(async (req, res) => {
++      const orderId = UUID.parse(req.params.orderId);
++      sweepExpired();
++      const now = iso();
++      db.transaction(() => {
++        const a = db
++          .prepare("SELECT id, expires_at FROM order_assignments WHERE order_id = ? AND rider_id = ? AND status = 'offered'")
++          .get(orderId, req.user.id) as { id: number; expires_at: string } | undefined;
++        if (!a) throw new HttpError(409, "This offer is no longer available");
++        if (a.expires_at < now) throw new HttpError(409, "This offer has expired");
++        const other = db
++          .prepare(
++            `SELECT 1 AS x FROM order_assignments a JOIN orders o ON o.id = a.order_id
++             WHERE a.rider_id = ? AND a.status = 'accepted' AND o.status IN ('accepted','preparing','out_for_delivery') LIMIT 1`
++          )
++          .get(req.user.id);
++        if (other) throw new HttpError(409, "Finish your current delivery first");
++        db.prepare("UPDATE order_assignments SET status = 'accepted', responded_at = ? WHERE id = ?").run(now, a.id);
++      })();
++      emitOrder(orderId);
++      res.json(riderCard(orderId, req.user.id, true));
++    })
++  );
++
++  router.post(
++    "/rider/assignments/:orderId/decline",
++    requireAuth("rider"),
++    wrap(async (req, res) => {
++      const orderId = UUID.parse(req.params.orderId);
++      const { reason } = z.object({ reason: z.string().trim().max(200).optional() }).parse(req.body || {});
++      const now = iso();
++      db.transaction(() => {
++        const a = db
++          .prepare(
++            `SELECT a.id FROM order_assignments a JOIN orders o ON o.id = a.order_id
++             WHERE a.order_id = ? AND a.rider_id = ? AND a.status IN ('offered','accepted') AND o.status IN ('accepted','preparing')`
++          )
++          .get(orderId, req.user.id) as { id: number } | undefined;
++        if (!a) throw new HttpError(409, "You can no longer decline this order");
++        db.prepare("UPDATE order_assignments SET status = 'declined', responded_at = ?, decline_reason = ? WHERE id = ?").run(now, reason || null, a.id);
++        releaseOrder(orderId, req.user.id);
++      })();
++      audit(req, req.user.id, "rider_declined", { orderId });
++      emitOrder(orderId);
++      res.sendStatus(204);
++    })
++  );
++
++  // ================================================================
++  // RIDER APP: payment methods + issue reports
++  // ================================================================
++  const maskValue = (type: string, plain: string) =>
++    type === "upi" ? plain : "XXXXXX" + plain.slice(-4);
++
++  router.get(
++    "/rider/payment-methods",
++    requireAuth("rider"),
++    wrap(async (req, res) => {
++      const rows = db.prepare("SELECT * FROM rider_payment_methods WHERE rider_id = ? ORDER BY created_at").all(req.user.id) as Record<string, any>[];
++      res.json(
++        rows.map((m) => ({
++          id: m.id,
++          type: m.type === "upi" ? "UPI" : "Bank",
++          value: maskValue(m.type, d.decrypt(m.value_enc)),
++          ifsc: m.ifsc || "",
++          name: m.holder_name || "",
++          label: m.label,
++        }))
++      );
++    })
++  );
++
++  router.post(
++    "/rider/payment-methods",
++    requireAuth("rider"),
++    wrap(async (req, res) => {
++      const b = z
++        .object({
++          type: z.enum(["UPI", "Bank"]),
++          value: z.string().trim().min(3).max(60),
++          ifsc: z.string().trim().max(15).optional(),
++          name: z.string().trim().max(80).optional(),
++          label: z.string().trim().max(40).default(""),
++        })
++        .parse(req.body);
++      if (b.type === "UPI" && !/^[\w.\-]{2,}@[\w.\-]{2,}$/.test(b.value)) throw new HttpError(400, "Enter a valid UPI ID");
++      if (b.type === "Bank") {
++        if (!/^\d{6,20}$/.test(b.value)) throw new HttpError(400, "Enter a valid account number");
++        if (!b.ifsc || !/^[A-Za-z]{4}0[A-Za-z0-9]{6}$/.test(b.ifsc)) throw new HttpError(400, "Enter a valid IFSC code");
++        if (!b.name) throw new HttpError(400, "Enter the account holder name");
++      }
++      const count = (db.prepare("SELECT COUNT(*) AS c FROM rider_payment_methods WHERE rider_id = ?").get(req.user.id) as { c: number }).c;
++      if (count >= 5) throw new HttpError(409, "You can save up to 5 payment methods");
++      const id = crypto.randomUUID();
++      db.prepare("INSERT INTO rider_payment_methods (id, rider_id, type, value_enc, ifsc, holder_name, label) VALUES (?, ?, ?, ?, ?, ?, ?)").run(
++        id,
++        req.user.id,
++        b.type === "UPI" ? "upi" : "bank",
++        d.encrypt(b.value),
++        b.type === "Bank" ? b.ifsc!.toUpperCase() : null,
++        b.type === "Bank" ? b.name : null,
++        b.label
++      );
++      audit(req, req.user.id, "rider_payment_method_added", { type: b.type });
++      res.status(201).json({ id });
++    })
++  );
++
++  router.delete(
++    "/rider/payment-methods/:id",
++    requireAuth("rider"),
++    wrap(async (req, res) => {
++      const id = UUID.parse(req.params.id);
++      db.prepare("DELETE FROM rider_payment_methods WHERE id = ? AND rider_id = ?").run(id, req.user.id);
++      res.sendStatus(204);
++    })
++  );
++
++  router.post(
++    "/rider/issues",
++    requireAuth("rider"),
++    wrap(async (req, res) => {
++      const b = z
++        .object({
++          category: z.enum(["Payment Issue", "Order Problem", "App Technical Bug", "Safety Concern", "Other"]),
++          description: z.string().trim().min(5).max(1000),
++        })
++        .parse(req.body);
++      const open = (db.prepare("SELECT COUNT(*) AS c FROM rider_issues WHERE rider_id = ? AND status = 'open'").get(req.user.id) as { c: number }).c;
++      if (open >= 10) throw new HttpError(429, "You already have several open reports. Please wait for a reply.");
++      const id = crypto.randomUUID();
++      db.prepare("INSERT INTO rider_issues (id, rider_id, category, description) VALUES (?, ?, ?, ?)").run(id, req.user.id, b.category, b.description);
++      res.status(201).json({ id });
++    })
++  );
++
++  // ================================================================
++  // ADMIN: applications, approval, suspend, rate, settings
++  // ================================================================
++  const appRow = (r: Record<string, any>) => ({
++    id: r.id,
++    name: r.name,
++    phone: d.readUserPhone(r),
++    email: r.email || "",
++    city: r.city,
++    vehicle: { type: r.vehicle_type, model: r.vehicle_model, number: r.vehicle_number, license: r.license_number },
++    zones: parseZones(r.zones),
++    status: r.role === "rider" ? "approved" : r.p_status,
++    rejectReason: r.reject_reason || "",
++    appliedAt: r.applied_at,
++    reviewedAt: r.reviewed_at || null,
++    blocked: Boolean(r.is_blocked),
++  });
++
++  router.get(
++    "/admin/rider-applications",
++    requireAuth(...ORDER_STAFF),
++    wrap(async (req, res) => {
++      const { status } = z.object({ status: z.enum(["pending", "approved", "rejected", "all"]).default("pending") }).parse(req.query);
++      const rows = db
++        .prepare(
++          `SELECT u.id, u.name, u.role, u.phone, u.phone_enc, u.is_blocked, p.status AS p_status, p.email, p.city, p.vehicle_type, p.vehicle_model,
++                  p.vehicle_number, p.license_number, p.zones, p.reject_reason, p.applied_at, p.reviewed_at
++           FROM rider_profiles p JOIN users u ON u.id = p.user_id
++           ${status === "all" ? "" : "WHERE p.status = ?"}
++           ORDER BY p.applied_at DESC LIMIT 200`
++        )
++        .all(...(status === "all" ? [] : [status])) as Record<string, any>[];
++      res.json(rows.map(appRow));
++    })
++  );
++
++  router.post(
++    "/admin/rider-applications/:id/approve",
++    requireAuth(...ORDER_STAFF),
++    wrap(async (req, res) => {
++      const id = UUID.parse(req.params.id);
++      const b = z.object({ perDeliveryPaise: Paise.optional() }).parse(req.body || {});
++      db.transaction(() => {
++        const p = db.prepare("SELECT status FROM rider_profiles WHERE user_id = ?").get(id) as { status: string } | undefined;
++        if (!p) throw new HttpError(404, "Application not found");
++        if (p.status === "approved") throw new HttpError(409, "Already approved");
++        db.prepare(
++          `UPDATE rider_profiles SET status = 'approved', reject_reason = NULL, reviewed_by = ?, reviewed_at = ?,
++             per_delivery_paise = COALESCE(?, per_delivery_paise) WHERE user_id = ?`
++        ).run(req.user.id, iso(), b.perDeliveryPaise ?? null, id);
++        db.prepare("UPDATE users SET role = 'rider' WHERE id = ? AND role = 'customer'").run(id);
++      })();
++      audit(req, req.user.id, "rider_approved", { riderId: id });
++      res.sendStatus(204);
++    })
++  );
++
++  router.post(
++    "/admin/rider-applications/:id/reject",
++    requireAuth(...ORDER_STAFF),
++    wrap(async (req, res) => {
++      const id = UUID.parse(req.params.id);
++      const b = z.object({ reason: z.string().trim().min(3).max(200) }).parse(req.body);
++      const u = db.prepare("SELECT role FROM users WHERE id = ?").get(id) as { role: string } | undefined;
++      if (!u) throw new HttpError(404, "Application not found");
++      if (u.role === "rider") throw new HttpError(409, "This rider is already approved. Suspend the rider instead.");
++      const ch = db
++        .prepare("UPDATE rider_profiles SET status = 'rejected', reject_reason = ?, reviewed_by = ?, reviewed_at = ? WHERE user_id = ?")
++        .run(b.reason, req.user.id, iso(), id);
++      if (!ch.changes) throw new HttpError(404, "Application not found");
++      audit(req, req.user.id, "rider_rejected", { riderId: id });
++      res.sendStatus(204);
++    })
++  );
++
++  function ensureRider(id: string) {
++    const u = db.prepare("SELECT id, role FROM users WHERE id = ?").get(id) as { id: string; role: string } | undefined;
++    if (!u || u.role !== "rider") throw new HttpError(404, "Rider not found");
++    return u;
++  }
++
++  router.post(
++    "/admin/riders/:id/suspend",
++    requireAuth(...ORDER_STAFF),
++    wrap(async (req, res) => {
++      const id = UUID.parse(req.params.id);
++      ensureRider(id);
++      const offered = db
++        .prepare("SELECT order_id FROM order_assignments WHERE rider_id = ? AND status IN ('offered','accepted')")
++        .all(id) as { order_id: string }[];
++      db.transaction(() => {
++        db.prepare("UPDATE users SET is_blocked = 1, is_online = 0, last_seen_at = ? WHERE id = ?").run(iso(), id);
++        db.prepare("UPDATE order_assignments SET status = 'cancelled', responded_at = ? WHERE rider_id = ? AND status IN ('offered','accepted')").run(iso(), id);
++        for (const o of offered) releaseOrder(o.order_id, id);
++        db.prepare("UPDATE refresh_tokens SET revoked = 1 WHERE user_id = ?").run(id);
++      })();
++      audit(req, req.user.id, "rider_suspended", { riderId: id });
++      offered.forEach((o) => emitOrder(o.order_id));
++      res.sendStatus(204);
++    })
++  );
++
++  router.post(
++    "/admin/riders/:id/reinstate",
++    requireAuth(...ORDER_STAFF),
++    wrap(async (req, res) => {
++      const id = UUID.parse(req.params.id);
++      ensureRider(id);
++      db.prepare("UPDATE users SET is_blocked = 0, failed_logins = 0, locked_until = NULL WHERE id = ?").run(id);
++      audit(req, req.user.id, "rider_reinstated", { riderId: id });
++      res.sendStatus(204);
++    })
++  );
++
++  router.patch(
++    "/admin/riders/:id/rate",
++    requireAuth(...ORDER_STAFF),
++    wrap(async (req, res) => {
++      const id = UUID.parse(req.params.id);
++      const b = z.object({ perDeliveryPaise: Paise }).parse(req.body);
++      ensureRider(id);
++      db.prepare("UPDATE rider_profiles SET per_delivery_paise = ? WHERE user_id = ?").run(b.perDeliveryPaise, id);
++      audit(req, req.user.id, "rider_rate_changed", { riderId: id, perDeliveryPaise: b.perDeliveryPaise });
++      res.sendStatus(204);
++    })
++  );
++
++  router.get(
++    "/admin/rider-settings",
++    requireAuth(...ORDER_STAFF),
++    wrap(async (_req, res) => {
++      res.json({ defaultPaise: defaultRatePaise(), offerSeconds: offerSeconds() });
++    })
++  );
++  router.put(
++    "/admin/rider-settings",
++    requireAuth(...OWNER),
++    wrap(async (req, res) => {
++      const b = z.object({ defaultPaise: Paise, offerSeconds: z.number().int().min(15).max(900) }).parse(req.body);
++      const up = db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)");
++      db.transaction(() => {
++        up.run("riderDefaultPaise", String(b.defaultPaise));
++        up.run("riderOfferSeconds", String(b.offerSeconds));
++      })();
++      audit(req, req.user.id, "rider_settings_updated", b);
++      res.json(b);
++    })
++  );
++
++  // ================================================================
++  // ADMIN: assign an order to a rider
++  // ================================================================
++  router.get(
++    "/admin/orders/:id/assignment",
++    requireAuth(...ORDER_STAFF),
++    wrap(async (req, res) => {
++      const id = UUID.parse(req.params.id);
++      sweepExpired();
++      const o = db.prepare("SELECT id, status FROM orders WHERE id = ?").get(id) as { id: string; status: string } | undefined;
++      if (!o) throw new HttpError(404, "Not found");
++      const hist = db
++        .prepare(
++          `SELECT a.id, a.status, a.rider_amount_paise, a.decline_reason, a.offered_at, a.expires_at, a.responded_at, u.id AS rider_id, u.name AS rider_name
++           FROM order_assignments a JOIN users u ON u.id = a.rider_id WHERE a.order_id = ? ORDER BY a.id DESC LIMIT 20`
++        )
++        .all(id) as Record<string, any>[];
++      const map = (a: Record<string, any>) => ({
++        id: a.id,
++        status: a.status,
++        riderId: a.rider_id,
++        riderName: a.rider_name,
++        riderAmountPaise: a.rider_amount_paise,
++        declineReason: a.decline_reason || "",
++        offeredAt: a.offered_at,
++        expiresAt: a.expires_at,
++        respondedAt: a.responded_at,
++      });
++      const current = hist.find((a) => a.status === "offered" || a.status === "accepted");
++      const riders = db
++        .prepare(
++          `SELECT u.id, u.name, u.is_online, u.last_seen_at,
++                  COALESCE(NULLIF(p.per_delivery_paise, 0), ?) AS rate,
++                  (SELECT COUNT(*) FROM orders x WHERE x.rider_id = u.id AND x.status IN ('accepted','preparing','out_for_delivery')) AS active
++           FROM users u LEFT JOIN rider_profiles p ON p.user_id = u.id
++           WHERE u.role = 'rider' AND u.is_blocked = 0 ORDER BY u.is_online DESC, u.name`
++        )
++        .all(defaultRatePaise()) as Record<string, any>[];
++      res.json({
++        orderStatus: o.status,
++        canAssign: o.status === "accepted" || o.status === "preparing",
++        current: current ? map(current) : null,
++        history: hist.map(map),
++        riders: riders.map((r) => ({
++          id: r.id,
++          name: r.name,
++          online: Boolean(r.is_online) && isFresh(r.last_seen_at),
++          active: Number(r.active || 0),
++          ratePaise: Number(r.rate || 0),
++        })),
++      });
++    })
++  );
++
++  router.post(
++    "/admin/orders/:id/assign",
++    requireAuth(...ORDER_STAFF),
++    wrap(async (req, res) => {
++      const id = UUID.parse(req.params.id);
++      const b = z.object({ riderId: UUID, amountPaise: Paise.optional() }).parse(req.body);
++      let assignmentId = 0;
++      const expiresAt = new Date(Date.now() + offerSeconds() * 1000).toISOString();
++      db.transaction(() => {
++        const o = db.prepare("SELECT id, status FROM orders WHERE id = ?").get(id) as { id: string; status: string } | undefined;
++        if (!o) throw new HttpError(404, "Order not found");
++        if (o.status !== "accepted" && o.status !== "preparing") {
++          throw new HttpError(409, "Accept the order first. A rider can only be assigned while it is accepted or preparing.");
++        }
++        const rider = db.prepare("SELECT id, role, is_blocked FROM users WHERE id = ?").get(b.riderId) as Record<string, any> | undefined;
++        if (!rider || rider.role !== "rider") throw new HttpError(404, "Rider not found");
++        if (rider.is_blocked) throw new HttpError(409, "This rider is suspended");
++        // replace any live offer for this order
++        db.prepare("UPDATE order_assignments SET status = 'cancelled', responded_at = ? WHERE order_id = ? AND status IN ('offered','accepted')").run(iso(), id);
++        const amount = b.amountPaise ?? rateFor(b.riderId);
++        const r = db
++          .prepare("INSERT INTO order_assignments (order_id, rider_id, assigned_by, rider_amount_paise, expires_at) VALUES (?, ?, ?, ?, ?)")
++          .run(id, b.riderId, req.user.id, amount, expiresAt);
++        assignmentId = Number(r.lastInsertRowid);
++        // holding orders.rider_id keeps other riders from claiming it (existing endpoints check it)
++        db.prepare("UPDATE orders SET rider_id = ? WHERE id = ?").run(b.riderId, id);
++      })();
++      audit(req, req.user.id, "order_assigned", { orderId: id, riderId: b.riderId });
++      emitOrder(id);
++      res.status(201).json({ assignmentId, expiresAt });
++    })
++  );
++
++  router.post(
++    "/admin/orders/:id/unassign",
++    requireAuth(...ORDER_STAFF),
++    wrap(async (req, res) => {
++      const id = UUID.parse(req.params.id);
++      db.transaction(() => {
++        const a = db
++          .prepare("SELECT id, rider_id FROM order_assignments WHERE order_id = ? AND status IN ('offered','accepted')")
++          .get(id) as { id: number; rider_id: string } | undefined;
++        const o = db.prepare("SELECT status FROM orders WHERE id = ?").get(id) as { status: string } | undefined;
++        if (!a || !o) throw new HttpError(404, "No active assignment");
++        if (o.status !== "accepted" && o.status !== "preparing") throw new HttpError(409, "The rider has already picked this order up");
++        db.prepare("UPDATE order_assignments SET status = 'cancelled', responded_at = ? WHERE id = ?").run(iso(), a.id);
++        releaseOrder(id, a.rider_id);
++      })();
++      audit(req, req.user.id, "order_unassigned", { orderId: id });
++      emitOrder(id);
++      res.sendStatus(204);
++    })
++  );
++
++  // ================================================================
++  // ADMIN: analytics
++  // ================================================================
++  router.get(
++    "/admin/rider-analytics",
++    requireAuth(...ORDER_STAFF),
++    wrap(async (req, res) => {
++      const q = z.object({ from: z.string().optional(), to: z.string().optional() }).parse(req.query);
++      const r = dateRange(q);
++      sweepExpired();
++      const rows = db
++        .prepare(
++          `SELECT u.id, u.name, u.phone, u.phone_enc, u.is_blocked, u.is_online, u.last_seen_at,
++                  COALESCE(NULLIF(p.per_delivery_paise,0), @def) AS rate, p.city, p.vehicle_type, p.vehicle_number,
++             (SELECT COUNT(*) FROM orders o WHERE o.rider_id = u.id AND o.status = 'out_for_delivery') AS active,
++             (SELECT COUNT(*) FROM rider_earnings e WHERE e.rider_id = u.id AND e.delivered_at >= @f AND e.delivered_at < @t) AS delivered,
++             (SELECT COALESCE(SUM(e.amount_paise),0) FROM rider_earnings e WHERE e.rider_id = u.id AND e.delivered_at >= @f AND e.delivered_at < @t) AS earned,
++             (SELECT COALESCE(SUM(e.cod_collected_paise),0) FROM rider_earnings e WHERE e.rider_id = u.id AND e.delivered_at >= @f AND e.delivered_at < @t) AS cod,
++             (SELECT COALESCE(SUM(o.total_paise),0) FROM rider_earnings e JOIN orders o ON o.id = e.order_id WHERE e.rider_id = u.id AND e.delivered_at >= @f AND e.delivered_at < @t) AS collection,
++             (SELECT COUNT(*) FROM order_assignments a WHERE a.rider_id = u.id AND a.offered_at >= @f AND a.offered_at < @t) AS offered,
++             (SELECT COUNT(*) FROM order_assignments a WHERE a.rider_id = u.id AND a.offered_at >= @f AND a.offered_at < @t AND a.status IN ('accepted','completed')) AS accepted,
++             (SELECT COUNT(*) FROM order_assignments a WHERE a.rider_id = u.id AND a.offered_at >= @f AND a.offered_at < @t AND a.status = 'declined') AS declined,
++             (SELECT COUNT(*) FROM order_assignments a WHERE a.rider_id = u.id AND a.offered_at >= @f AND a.offered_at < @t AND a.status = 'expired') AS expired,
++             (SELECT COUNT(*) FROM orders o WHERE o.rider_id = u.id AND o.status = 'failed' AND o.created_at >= @f AND o.created_at < @t) AS failed
++           FROM users u LEFT JOIN rider_profiles p ON p.user_id = u.id
++           WHERE u.role = 'rider' ORDER BY u.is_online DESC, u.name`
++        )
++        .all({ def: defaultRatePaise(), f: r.from, t: r.to }) as Record<string, any>[];
++      const online = onlineMsByRider(r.from, r.to);
++      const riders = rows.map((x) => {
++        const bal = balances(x.id);
++        const rt = ratingFor(x.id);
++        return {
++          id: x.id,
++          name: x.name,
++          phone: d.readUserPhone(x),
++          city: x.city || "",
++          vehicle: [x.vehicle_type, x.vehicle_number].filter(Boolean).join(" · "),
++          blocked: Boolean(x.is_blocked),
++          online: !x.is_blocked && Boolean(x.is_online) && isFresh(x.last_seen_at),
++          lastSeenAt: x.last_seen_at || null,
++          ratePaise: x.rate,
++          active: x.active,
++          delivered: x.delivered,
++          failed: x.failed,
++          earnedPaise: x.earned,
++          codCollectedPaise: x.cod,
++          collectionPaise: x.collection,
++          onlineMinutes: minutes(online.get(x.id) || 0),
++          offered: x.offered,
++          accepted: x.accepted,
++          declined: x.declined,
++          expired: x.expired,
++          rating: rt.rating,
++          ratingCount: rt.ratingCount,
++          balanceDuePaise: bal.balanceDuePaise,
++          cashInHandPaise: bal.cashInHandPaise,
++        };
++      });
++      const sum = <K extends keyof (typeof riders)[number]>(k: K) => riders.reduce((s, x) => s + (Number(x[k]) || 0), 0);
++      const pending = (db.prepare("SELECT COUNT(*) AS c FROM rider_profiles p JOIN users u ON u.id = p.user_id WHERE p.status = 'pending'").get() as { c: number }).c;
++      const issues = (db.prepare("SELECT COUNT(*) AS c FROM rider_issues WHERE status = 'open'").get() as { c: number }).c;
++      res.json({
++        from: r.from,
++        to: r.to,
++        totals: {
++          riders: riders.length,
++          online: riders.filter((x) => x.online).length,
++          delivered: sum("delivered"),
++          earnedPaise: sum("earnedPaise"),
++          collectionPaise: sum("collectionPaise"),
++          cashInHandPaise: sum("cashInHandPaise"),
++          balanceDuePaise: sum("balanceDuePaise"),
++          onlineMinutes: sum("onlineMinutes"),
++          pendingApplications: pending,
++          openIssues: issues,
++        },
++        riders,
++      });
++    })
++  );
++
++  router.get(
++    "/admin/riders/:id/analytics",
++    requireAuth(...ORDER_STAFF),
++    wrap(async (req, res) => {
++      const id = UUID.parse(req.params.id);
++      const q = z.object({ from: z.string().optional(), to: z.string().optional(), tz: z.any().optional() }).parse(req.query);
++      const r = dateRange(q, 14);
++      const tz = tzOf(q.tz);
++      const u = db.prepare("SELECT id, name, role, phone, phone_enc, is_blocked, is_online, last_seen_at, created_at FROM users WHERE id = ?").get(id) as
++        | Record<string, any>
++        | undefined;
++      const p = db.prepare("SELECT * FROM rider_profiles WHERE user_id = ?").get(id) as Record<string, any> | undefined;
++      if (!u || !p) throw new HttpError(404, "Rider not found");
++
++      const dayExpr = `substr(datetime(e.delivered_at, '${tz >= 0 ? "+" : "-"}${Math.abs(tz)} minutes'), 1, 10)`;
++      const daily = db
++        .prepare(
++          `SELECT ${dayExpr} AS day, COUNT(*) AS delivered, COALESCE(SUM(e.amount_paise),0) AS earned, COALESCE(SUM(e.cod_collected_paise),0) AS cod
++           FROM rider_earnings e WHERE e.rider_id = ? AND e.delivered_at >= ? AND e.delivered_at < ? GROUP BY day ORDER BY day`
++        )
++        .all(id, r.from, r.to) as Record<string, any>[];
++
++      // online minutes per local day
++      const sessions = db
++        .prepare(
++          `SELECT started_at, last_ping_at, ended_at FROM rider_sessions
++           WHERE rider_id = ? AND started_at < ? AND COALESCE(ended_at, last_ping_at) >= ? ORDER BY started_at`
++        )
++        .all(id, r.to, r.from) as Record<string, string>[];
++      const onlineByDay = new Map<string, number>();
++      const nowMs = Date.now();
++      for (const s of sessions) {
++        const st = Date.parse(s.started_at);
++        const en = s.ended_at ? Date.parse(s.ended_at) : nowMs - Date.parse(s.last_ping_at) <= ONLINE_FRESH_MS ? nowMs : Date.parse(s.last_ping_at);
++        let cur = Math.max(st, Date.parse(r.from));
++        const stop = Math.min(en, Date.parse(r.to));
++        while (cur < stop) {
++          const dayEnd = (Math.floor((cur + tz * MIN) / DAY) + 1) * DAY - tz * MIN;
++          const seg = Math.min(dayEnd, stop) - cur;
++          const key = new Date(cur + tz * MIN).toISOString().slice(0, 10);
++          onlineByDay.set(key, (onlineByDay.get(key) || 0) + seg);
++          cur = Math.min(dayEnd, stop);
++        }
++      }
++      const dayMap = new Map<string, any>();
++      for (const x of daily) dayMap.set(x.day, { day: x.day, delivered: x.delivered, earnedPaise: x.earned, codPaise: x.cod, onlineMinutes: 0 });
++      for (const [k, ms] of onlineByDay) {
++        const row = dayMap.get(k) || { day: k, delivered: 0, earnedPaise: 0, codPaise: 0, onlineMinutes: 0 };
++        row.onlineMinutes = minutes(ms);
++        dayMap.set(k, row);
++      }
++      const series = [...dayMap.values()].sort((a, b) => (a.day < b.day ? -1 : 1));
++
++      const recent = db
++        .prepare(
++          `SELECT e.order_id, e.amount_paise, e.cod_collected_paise, e.delivered_at, o.total_paise, o.payment_method
++           FROM rider_earnings e JOIN orders o ON o.id = e.order_id WHERE e.rider_id = ? ORDER BY e.delivered_at DESC LIMIT 20`
++        )
++        .all(id) as Record<string, any>[];
++      const payouts = db.prepare("SELECT id, amount_paise, note, paid_at FROM rider_payouts WHERE rider_id = ? ORDER BY paid_at DESC LIMIT 20").all(id) as Record<string, any>[];
++      const deposits = db
++        .prepare("SELECT id, amount_paise, note, received_at FROM rider_cash_deposits WHERE rider_id = ? ORDER BY received_at DESC LIMIT 20")
++        .all(id) as Record<string, any>[];
++      const issues = db
++        .prepare("SELECT id, category, description, status, resolution_note, created_at, resolved_at FROM rider_issues WHERE rider_id = ? ORDER BY created_at DESC LIMIT 20")
++        .all(id) as Record<string, any>[];
++      const recentSessions = db
++        .prepare("SELECT started_at, last_ping_at, ended_at FROM rider_sessions WHERE rider_id = ? ORDER BY started_at DESC LIMIT 10")
++        .all(id) as Record<string, string>[];
++      const assignments = db
++        .prepare("SELECT order_id, status, rider_amount_paise, decline_reason, offered_at FROM order_assignments WHERE rider_id = ? ORDER BY id DESC LIMIT 20")
++        .all(id) as Record<string, any>[];
++
++      // payment methods: full value only for the owner (and that view is audited), masked otherwise
++      const isOwner = (OWNER as readonly string[]).includes(req.user.role);
++      const pm = db.prepare("SELECT * FROM rider_payment_methods WHERE rider_id = ? ORDER BY created_at").all(id) as Record<string, any>[];
++      if (isOwner && pm.length) audit(req, req.user.id, "rider_payment_methods_viewed", { riderId: id });
++      const methods = pm.map((m) => {
++        const plain = d.decrypt(m.value_enc);
++        return {
++          id: m.id,
++          type: m.type === "upi" ? "UPI" : "Bank",
++          value: isOwner ? plain : maskValue(m.type, plain),
++          ifsc: isOwner ? m.ifsc || "" : "",
++          holder: m.holder_name || "",
++          label: m.label,
++        };
++      });
++
++      const rt = ratingFor(id);
++      const totals = db
++        .prepare(
++          `SELECT COUNT(*) AS n, COALESCE(SUM(amount_paise),0) AS earned, COALESCE(SUM(cod_collected_paise),0) AS cod
++           FROM rider_earnings WHERE rider_id = ? AND delivered_at >= ? AND delivered_at < ?`
++        )
++        .get(id, r.from, r.to) as { n: number; earned: number; cod: number };
++      const onl = onlineMsByRider(r.from, r.to, id).get(id) || 0;
++
++      res.json({
++        from: r.from,
++        to: r.to,
++        rider: {
++          id: u.id,
++          name: u.name,
++          phone: d.readUserPhone(u),
++          email: p.email || "",
++          city: p.city,
++          vehicle: { type: p.vehicle_type, model: p.vehicle_model, number: p.vehicle_number, license: p.license_number },
++          zones: parseZones(p.zones),
++          status: u.role === "rider" ? "approved" : p.status,
++          blocked: Boolean(u.is_blocked),
++          online: !u.is_blocked && Boolean(u.is_online) && isFresh(u.last_seen_at),
++          lastSeenAt: u.last_seen_at || null,
++          joinedAt: u.created_at,
++          ratePaise: p.per_delivery_paise > 0 ? p.per_delivery_paise : defaultRatePaise(),
++          rating: rt.rating,
++          ratingCount: rt.ratingCount,
++        },
++        range: { delivered: totals.n, earnedPaise: totals.earned, codCollectedPaise: totals.cod, onlineMinutes: minutes(onl) },
++        balances: balances(id),
++        series,
++        recentDeliveries: recent.map((x) => ({
++          orderId: x.order_id,
++          shortId: shortId(x.order_id),
++          deliveredAt: x.delivered_at,
++          totalPaise: x.total_paise,
++          earningPaise: x.amount_paise,
++          codCollectedPaise: x.cod_collected_paise,
++          paymentType: x.payment_method === "cod" ? "Cash" : "Prepaid",
++        })),
++        assignments: assignments.map((a) => ({
++          orderId: a.order_id,
++          shortId: shortId(a.order_id),
++          status: a.status,
++          riderAmountPaise: a.rider_amount_paise,
++          declineReason: a.decline_reason || "",
++          offeredAt: a.offered_at,
++        })),
++        sessions: recentSessions.map((s) => ({ startedAt: s.started_at, endedAt: s.ended_at, lastPingAt: s.last_ping_at })),
++        payouts: payouts.map((x) => ({ id: x.id, amountPaise: x.amount_paise, note: x.note, at: x.paid_at })),
++        deposits: deposits.map((x) => ({ id: x.id, amountPaise: x.amount_paise, note: x.note, at: x.received_at })),
++        paymentMethods: methods,
++        issues: issues.map((x) => ({
++          id: x.id,
++          category: x.category,
++          description: x.description,
++          status: x.status,
++          resolutionNote: x.resolution_note || "",
++          createdAt: x.created_at,
++          resolvedAt: x.resolved_at || null,
++        })),
++      });
++    })
++  );
++
++  // ================================================================
++  // ADMIN: money (payout to rider, cash handed back by rider)
++  // ================================================================
++  router.post(
++    "/admin/riders/:id/payouts",
++    requireAuth(...OWNER),
++    wrap(async (req, res) => {
++      const id = UUID.parse(req.params.id);
++      const b = z.object({ amountPaise: z.number().int().min(100).max(5_000_000), note: z.string().trim().max(200).default("") }).parse(req.body);
++      ensureRider(id);
++      db.transaction(() => {
++        const bal = balances(id);
++        if (b.amountPaise > bal.balanceDuePaise) throw new HttpError(409, "Amount is more than the balance due to this rider");
++        db.prepare("INSERT INTO rider_payouts (rider_id, amount_paise, note, paid_by) VALUES (?, ?, ?, ?)").run(id, b.amountPaise, b.note, req.user.id);
++      })();
++      audit(req, req.user.id, "rider_payout", { riderId: id, amountPaise: b.amountPaise });
++      res.status(201).json(balances(id));
++    })
++  );
++
++  router.post(
++    "/admin/riders/:id/cash-deposits",
++    requireAuth(...ORDER_STAFF),
++    wrap(async (req, res) => {
++      const id = UUID.parse(req.params.id);
++      const b = z.object({ amountPaise: z.number().int().min(100).max(5_000_000), note: z.string().trim().max(200).default("") }).parse(req.body);
++      ensureRider(id);
++      db.transaction(() => {
++        const bal = balances(id);
++        if (b.amountPaise > bal.cashInHandPaise) throw new HttpError(409, "Amount is more than the cash this rider is holding");
++        db.prepare("INSERT INTO rider_cash_deposits (rider_id, amount_paise, note, received_by) VALUES (?, ?, ?, ?)").run(id, b.amountPaise, b.note, req.user.id);
++      })();
++      audit(req, req.user.id, "rider_cash_deposit", { riderId: id, amountPaise: b.amountPaise });
++      res.status(201).json(balances(id));
++    })
++  );
++
++  // ================================================================
++  // ADMIN: rider issue reports
++  // ================================================================
++  router.get(
++    "/admin/rider-issues",
++    requireAuth(...ORDER_STAFF),
++    wrap(async (req, res) => {
++      const { status } = z.object({ status: z.enum(["open", "resolved", "all"]).default("open") }).parse(req.query);
++      const rows = db
++        .prepare(
++          `SELECT i.*, u.name AS rider_name FROM rider_issues i JOIN users u ON u.id = i.rider_id
++           ${status === "all" ? "" : "WHERE i.status = ?"} ORDER BY i.created_at DESC LIMIT 200`
++        )
++        .all(...(status === "all" ? [] : [status])) as Record<string, any>[];
++      res.json(
++        rows.map((x) => ({
++          id: x.id,
++          riderId: x.rider_id,
++          riderName: x.rider_name,
++          category: x.category,
++          description: x.description,
++          status: x.status,
++          resolutionNote: x.resolution_note || "",
++          createdAt: x.created_at,
++          resolvedAt: x.resolved_at || null,
++        }))
++      );
++    })
++  );
++
++  router.post(
++    "/admin/rider-issues/:id/resolve",
++    requireAuth(...ORDER_STAFF),
++    wrap(async (req, res) => {
++      const id = UUID.parse(req.params.id);
++      const b = z.object({ note: z.string().trim().max(300).default("") }).parse(req.body || {});
++      const ch = db
++        .prepare("UPDATE rider_issues SET status = 'resolved', resolution_note = ?, resolved_by = ?, resolved_at = ? WHERE id = ? AND status = 'open'")
++        .run(b.note || null, req.user.id, iso(), id);
++      if (!ch.changes) throw new HttpError(404, "Issue not found or already resolved");
++      res.sendStatus(204);
++    })
++  );
++
++  app.use(router);
++}
+--- /dev/null
++++ b/src/riderTypes.ts
+@@ -0,0 +1,139 @@
++// Types for the rider operations screens (kept separate so src/types.ts stays untouched).
++export interface RiderApplication {
++  id: string;
++  name: string;
++  phone: string;
++  email: string;
++  city: string;
++  vehicle: { type: string; model: string; number: string; license: string };
++  zones: string[];
++  status: "pending" | "approved" | "rejected";
++  rejectReason: string;
++  appliedAt: string;
++  reviewedAt: string | null;
++  blocked: boolean;
++}
++
++export interface FleetRider {
++  id: string;
++  name: string;
++  phone: string;
++  city: string;
++  vehicle: string;
++  blocked: boolean;
++  online: boolean;
++  lastSeenAt: string | null;
++  ratePaise: number;
++  active: number;
++  delivered: number;
++  failed: number;
++  earnedPaise: number;
++  codCollectedPaise: number;
++  collectionPaise: number;
++  onlineMinutes: number;
++  offered: number;
++  accepted: number;
++  declined: number;
++  expired: number;
++  rating: number | null;
++  ratingCount: number;
++  balanceDuePaise: number;
++  cashInHandPaise: number;
++}
++
++export interface FleetAnalytics {
++  from: string;
++  to: string;
++  totals: {
++    riders: number;
++    online: number;
++    delivered: number;
++    earnedPaise: number;
++    collectionPaise: number;
++    cashInHandPaise: number;
++    balanceDuePaise: number;
++    onlineMinutes: number;
++    pendingApplications: number;
++    openIssues: number;
++  };
++  riders: FleetRider[];
++}
++
++export interface RiderDetail {
++  from: string;
++  to: string;
++  rider: {
++    id: string;
++    name: string;
++    phone: string;
++    email: string;
++    city: string;
++    vehicle: { type: string; model: string; number: string; license: string };
++    zones: string[];
++    status: string;
++    blocked: boolean;
++    online: boolean;
++    lastSeenAt: string | null;
++    joinedAt: string;
++    ratePaise: number;
++    rating: number | null;
++    ratingCount: number;
++  };
++  range: { delivered: number; earnedPaise: number; codCollectedPaise: number; onlineMinutes: number };
++  balances: {
++    earnedPaise: number;
++    paidPaise: number;
++    balanceDuePaise: number;
++    codCollectedPaise: number;
++    depositedPaise: number;
++    cashInHandPaise: number;
++  };
++  series: { day: string; delivered: number; earnedPaise: number; codPaise: number; onlineMinutes: number }[];
++  recentDeliveries: {
++    orderId: string;
++    shortId: string;
++    deliveredAt: string;
++    totalPaise: number;
++    earningPaise: number;
++    codCollectedPaise: number;
++    paymentType: string;
++  }[];
++  assignments: { orderId: string; shortId: string; status: string; riderAmountPaise: number; declineReason: string; offeredAt: string }[];
++  sessions: { startedAt: string; endedAt: string | null; lastPingAt: string }[];
++  payouts: { id: number; amountPaise: number; note: string; at: string }[];
++  deposits: { id: number; amountPaise: number; note: string; at: string }[];
++  paymentMethods: { id: string; type: string; value: string; ifsc: string; holder: string; label: string }[];
++  issues: { id: string; category: string; description: string; status: string; resolutionNote: string; createdAt: string; resolvedAt: string | null }[];
++}
++
++export interface OrderAssignmentInfo {
++  orderStatus: string;
++  canAssign: boolean;
++  current: AssignmentRow | null;
++  history: AssignmentRow[];
++  riders: { id: string; name: string; online: boolean; active: number; ratePaise: number }[];
++}
++
++export interface AssignmentRow {
++  id: number;
++  status: "offered" | "accepted" | "declined" | "expired" | "cancelled" | "completed";
++  riderId: string;
++  riderName: string;
++  riderAmountPaise: number;
++  declineReason: string;
++  offeredAt: string;
++  expiresAt: string;
++  respondedAt: string | null;
++}
++
++export interface RiderIssueRow {
++  id: string;
++  riderId: string;
++  riderName: string;
++  category: string;
++  description: string;
++  status: "open" | "resolved";
++  resolutionNote: string;
++  createdAt: string;
++  resolvedAt: string | null;
++}
+--- a/src/App.tsx
++++ b/src/App.tsx
+@@ -551,7 +551,7 @@
+           {currentView === "dashboard" && <DashboardPage tick={tick} />}
+           {currentView === "orders" && <OrdersPage tick={tick} canAct={canAct} />}
+           {currentView === "catalogue" && <CataloguePage />}
+-          {currentView === "riders" && <RidersPage tick={tick} />}
++          {currentView === "riders" && <RidersPage tick={tick} role={me.role} />}
+           {currentView === "customers" && <CustomersPage />}
+           {currentView === "marketing" && <MarketingPage />}
+           {currentView === "reviews" && <ReviewsPage />}
+--- a/src/pages/RidersPage.tsx
++++ b/src/pages/RidersPage.tsx
+@@ -1,99 +1,66 @@
+ import React, { useEffect, useState } from "react";
+-import { Bike, Phone } from "lucide-react";
+ import { api } from "../api";
+-import type { AdminRider } from "../types";
++import type { FleetAnalytics } from "../riderTypes";
+ import { cn } from "../utils";
+-
+-export default function RidersPage({ tick }: { tick: number }) {
+-  const [riders, setRiders] = useState<AdminRider[]>([]);
+-  const [loading, setLoading] = useState(true);
+-  const [error, setError] = useState("");
+-
++import RiderApplications from "./riders/RiderApplications";
++import RiderDetailModal from "./riders/RiderDetailModal";
++import RiderFleet from "./riders/RiderFleet";
++import RiderIssues from "./riders/RiderIssues";
++
++type Tab = "fleet" | "applications" | "issues";
++
++export default function RidersPage({ tick, role }: { tick: number; role?: string }) {
++  const [tab, setTab] = useState<Tab>("fleet");
++  const [openId, setOpenId] = useState<string | null>(null);
++  const [counts, setCounts] = useState({ applications: 0, issues: 0 });
++  const [reload, setReload] = useState(0);
++  const isOwner = role === "super_admin";
++
++  const loadCounts = () => {
++    const to = new Date().toISOString();
++    const from = new Date(Date.now() - 3600_000).toISOString();
++    api<FleetAnalytics>(`/admin/rider-analytics?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`)
++      .then((d) => setCounts({ applications: d.totals.pendingApplications, issues: d.totals.openIssues }))
++      .catch(() => {});
++  };
++  useEffect(loadCounts, [tick, reload]);
+   useEffect(() => {
+-    let active = true;
+-    api<AdminRider[]>("/admin/riders")
+-      .then((res) => {
+-        if (active) {
+-          setRiders(res);
+-          setLoading(false);
+-        }
+-      })
+-      .catch((e: any) => {
+-        if (active) {
+-          setError(e?.message || "Failed to load riders");
+-          setLoading(false);
+-        }
+-      });
+-    return () => {
+-      active = false;
+-    };
+-  }, [tick]);
++    const t = setInterval(loadCounts, 30_000);
++    return () => clearInterval(t);
++  }, []);
++
++  const changed = () => setReload((n) => n + 1);
++  const TABS: { id: Tab; label: string; badge: number }[] = [
++    { id: "fleet", label: "Fleet & analytics", badge: 0 },
++    { id: "applications", label: "Applications", badge: counts.applications },
++    { id: "issues", label: "Reports", badge: counts.issues },
++  ];
+ 
+   return (
+     <div className="space-y-6">
+       <div>
+         <h3 className="text-xl font-bold text-zinc-900">Delivery Fleet</h3>
+-        <p className="text-xs text-zinc-500 mt-0.5">Live rider availability from heartbeat signals · Add new riders in Staff</p>
++        <p className="text-xs text-zinc-500 mt-0.5">Approve riders, assign orders, track online time, deliveries, cash and payouts</p>
++      </div>
++
++      <div className="flex gap-1 border-b border-black/10">
++        {TABS.map((t) => (
++          <button
++            key={t.id}
++            onClick={() => setTab(t.id)}
++            className={cn("px-4 py-2.5 text-sm font-bold -mb-px border-b-2 flex items-center gap-2", tab === t.id ? "border-zinc-900 text-zinc-900" : "border-transparent text-zinc-400 hover:text-zinc-700")}
++          >
++            {t.label}
++            {t.badge > 0 && <span className="min-w-5 h-5 px-1.5 rounded-full bg-rose-600 text-white text-[10px] font-black flex items-center justify-center">{t.badge}</span>}
++          </button>
++        ))}
+       </div>
+ 
+-      {error && <div className="p-4 rounded-2xl bg-rose-50 text-rose-700 text-xs font-semibold">{error}</div>}
++      {tab === "fleet" && <RiderFleet key={reload} tick={tick} isOwner={isOwner} onOpen={setOpenId} />}
++      {tab === "applications" && <RiderApplications tick={tick} onChanged={changed} />}
++      {tab === "issues" && <RiderIssues tick={tick} onChanged={changed} />}
+ 
+-      {loading ? (
+-        <div className="py-12 text-center text-sm text-zinc-400">Loading riders...</div>
+-      ) : riders.length === 0 ? (
+-        <div className="bg-white rounded-3xl border border-black/5 p-12 text-center text-zinc-500">
+-          <Bike size={34} className="mx-auto text-zinc-300 mb-2" />
+-          <p className="text-sm">No riders yet. Add rider accounts from the Staff page.</p>
+-        </div>
+-      ) : (
+-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+-          {riders.map((r) => (
+-            <div key={r.id} className="bg-white p-6 rounded-3xl border border-black/5 shadow-sm space-y-4">
+-              <div className="flex items-start justify-between gap-3">
+-                <div className="flex items-center gap-3">
+-                  <div
+-                    className={cn(
+-                      "w-11 h-11 rounded-2xl flex items-center justify-center",
+-                      r.blocked ? "bg-rose-50 text-rose-600" : r.online ? "bg-emerald-50 text-emerald-600" : "bg-zinc-100 text-zinc-500"
+-                    )}
+-                  >
+-                    <Bike size={20} />
+-                  </div>
+-                  <div>
+-                    <h4 className="font-bold text-zinc-900">{r.name}</h4>
+-                    <p className="text-xs text-zinc-500 flex items-center gap-1 mt-0.5">
+-                      <Phone size={11} /> {r.phone}
+-                    </p>
+-                  </div>
+-                </div>
+-                <span
+-                  className={cn(
+-                    "px-2.5 py-1 rounded-full text-[11px] font-bold",
+-                    r.blocked
+-                      ? "bg-rose-50 text-rose-600"
+-                      : r.online
+-                        ? "bg-emerald-50 text-emerald-600"
+-                        : "bg-zinc-100 text-zinc-500"
+-                  )}
+-                >
+-                  {r.blocked ? "Blocked" : r.online ? "Online" : "Offline"}
+-                </span>
+-              </div>
+-
+-              <div className="grid grid-cols-2 gap-3 pt-2 border-t border-black/5">
+-                <div className="bg-zinc-50 rounded-2xl p-3">
+-                  <p className="text-[11px] text-zinc-500 font-medium">Active Deliveries</p>
+-                  <p className="text-xl font-black text-zinc-900 mt-0.5">{r.active}</p>
+-                </div>
+-                <div className="bg-zinc-50 rounded-2xl p-3">
+-                  <p className="text-[11px] text-zinc-500 font-medium">Total Delivered</p>
+-                  <p className="text-xl font-black text-zinc-900 mt-0.5">{r.delivered}</p>
+-                </div>
+-              </div>
+-            </div>
+-          ))}
+-        </div>
+-      )}
++      {openId && <RiderDetailModal riderId={openId} isOwner={isOwner} onClose={() => setOpenId(null)} onChanged={changed} />}
+     </div>
+   );
+ }
+--- a/src/pages/OrdersPage.tsx
++++ b/src/pages/OrdersPage.tsx
+@@ -15,6 +15,7 @@
+ import { api } from "../api";
+ import type { AdminOrder, CatalogueItem, OrderDetail, OrderStatus } from "../types";
+ import { STATUS_BADGE, cn, money, statusLabel, when } from "../utils";
++import AssignRiderPanel from "./riders/AssignRiderPanel";
+ 
+ type DateRangePreset = "all" | "today" | "last_7_days" | "this_month" | "last_month" | "custom";
+ 
+@@ -206,6 +207,8 @@
+               </p>
+             )}
+ 
++            {canAct && <AssignRiderPanel orderId={id} orderStatus={order.status} onChanged={() => run(async () => {})} />}
++
+             {canAct && (
+               <div className="space-y-3 pt-2 border-t border-black/5">
+                 {order.status === "placed" && (
+--- /dev/null
++++ b/src/pages/riders/shared.tsx
+@@ -0,0 +1,78 @@
++import React from "react";
++import { cn } from "../../utils";
++
++export const toPaise = (rupees: string): number => Math.round((parseFloat(rupees) || 0) * 100);
++export const toRupees = (paise: number): string => String(Math.round(paise) / 100);
++
++export function fmtMinutes(min: number): string {
++  if (!min) return "0m";
++  const h = Math.floor(min / 60);
++  const m = min % 60;
++  return h ? `${h}h ${m}m` : `${m}m`;
++}
++
++export function ago(iso: string | null): string {
++  if (!iso) return "never";
++  const s = Math.max(0, Math.round((Date.now() - new Date(iso).getTime()) / 1000));
++  if (s < 60) return "just now";
++  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
++  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
++  return `${Math.floor(s / 86400)} d ago`;
++}
++
++export const tzMinutes = () => -new Date().getTimezoneOffset();
++
++export type RangeId = "today" | "7d" | "30d";
++export const RANGES: { id: RangeId; label: string; days: number }[] = [
++  { id: "today", label: "Today", days: 0 },
++  { id: "7d", label: "7 days", days: 6 },
++  { id: "30d", label: "30 days", days: 29 },
++];
++export function rangeBounds(id: RangeId): { from: string; to: string } {
++  const days = RANGES.find((r) => r.id === id)!.days;
++  const start = new Date();
++  start.setHours(0, 0, 0, 0);
++  start.setDate(start.getDate() - days);
++  return { from: start.toISOString(), to: new Date(Date.now() + 60_000).toISOString() };
++}
++
++export function Card({ children, className }: { children: React.ReactNode; className?: string }) {
++  return <div className={cn("bg-white rounded-3xl border border-black/5 shadow-sm", className)}>{children}</div>;
++}
++
++export function Stat({ label, value, sub, tone }: { label: string; value: React.ReactNode; sub?: string; tone?: "warn" | "good" }) {
++  return (
++    <div className="bg-zinc-50 rounded-2xl p-3.5">
++      <p className="text-[11px] text-zinc-500 font-medium">{label}</p>
++      <p className={cn("text-lg font-black mt-0.5 tabular-nums", tone === "warn" ? "text-amber-700" : tone === "good" ? "text-emerald-700" : "text-zinc-900")}>{value}</p>
++      {sub && <p className="text-[11px] text-zinc-400 mt-0.5">{sub}</p>}
++    </div>
++  );
++}
++
++export function Pill({ tone, children }: { tone: "green" | "gray" | "red" | "amber" | "blue"; children: React.ReactNode }) {
++  const map = {
++    green: "bg-emerald-50 text-emerald-600",
++    gray: "bg-zinc-100 text-zinc-500",
++    red: "bg-rose-50 text-rose-600",
++    amber: "bg-amber-50 text-amber-700",
++    blue: "bg-sky-50 text-sky-700",
++  };
++  return <span className={cn("px-2.5 py-1 rounded-full text-[11px] font-bold whitespace-nowrap", map[tone])}>{children}</span>;
++}
++
++export function ErrorBox({ msg }: { msg: string }) {
++  if (!msg) return null;
++  return <div className="p-3 rounded-xl bg-rose-50 text-rose-700 text-xs font-semibold">{msg}</div>;
++}
++
++export const btnPrimary =
++  "px-4 py-2.5 rounded-xl bg-zinc-900 text-white text-xs font-bold hover:bg-zinc-700 disabled:opacity-50 transition-all";
++export const btnGhost =
++  "px-4 py-2.5 rounded-xl border border-black/10 text-zinc-700 text-xs font-bold hover:bg-zinc-50 disabled:opacity-50 transition-all";
++export const btnDanger =
++  "px-4 py-2.5 rounded-xl bg-rose-600 text-white text-xs font-bold hover:bg-rose-700 disabled:opacity-50 transition-all";
++export const btnGreen =
++  "px-4 py-2.5 rounded-xl bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 disabled:opacity-50 transition-all";
++export const inputCls =
++  "w-full px-3 py-2.5 rounded-xl border border-black/10 bg-white text-sm text-zinc-900 outline-none focus:border-zinc-400";
+--- /dev/null
++++ b/src/pages/riders/AssignRiderPanel.tsx
+@@ -0,0 +1,143 @@
++import React, { useEffect, useState } from "react";
++import { Bike } from "lucide-react";
++import { api } from "../../api";
++import type { OrderAssignmentInfo } from "../../riderTypes";
++import { money, when } from "../../utils";
++import { ErrorBox, Pill, btnDanger, btnPrimary, inputCls, toPaise, toRupees } from "./shared";
++
++// Shown inside the order detail dialog (Orders page). Lets staff offer an order to a rider,
++// set the rider's amount, and see whether the rider accepted, declined or let it expire.
++export default function AssignRiderPanel({
++  orderId,
++  orderStatus,
++  onChanged,
++}: {
++  orderId: string;
++  orderStatus: string;
++  onChanged: () => void;
++}) {
++  const [info, setInfo] = useState<OrderAssignmentInfo | null>(null);
++  const [riderId, setRiderId] = useState("");
++  const [amount, setAmount] = useState("");
++  const [busy, setBusy] = useState(false);
++  const [err, setErr] = useState("");
++  const [now, setNow] = useState(Date.now());
++
++  const load = () =>
++    api<OrderAssignmentInfo>(`/admin/orders/${orderId}/assignment`)
++      .then((d) => {
++        setInfo(d);
++        setErr("");
++      })
++      .catch((e: any) => setErr(e?.message || "Could not load rider details"));
++
++  useEffect(() => {
++    load();
++    const t = setInterval(load, 10_000);
++    return () => clearInterval(t);
++  }, [orderId, orderStatus]);
++
++  useEffect(() => {
++    const t = setInterval(() => setNow(Date.now()), 1000);
++    return () => clearInterval(t);
++  }, []);
++
++  if (!info) return err ? <ErrorBox msg={err} /> : null;
++  if (!info.canAssign && !info.current && info.history.length === 0) return null;
++
++  const pick = (id: string) => {
++    setRiderId(id);
++    const r = info.riders.find((x) => x.id === id);
++    setAmount(r ? toRupees(r.ratePaise) : "");
++  };
++
++  const act = async (fn: () => Promise<unknown>) => {
++    setBusy(true);
++    setErr("");
++    try {
++      await fn();
++      await load();
++      onChanged();
++    } catch (e: any) {
++      setErr(e?.message || "Action failed");
++    } finally {
++      setBusy(false);
++    }
++  };
++
++  const cur = info.current;
++  const secondsLeft = cur && cur.status === "offered" ? Math.max(0, Math.ceil((Date.parse(cur.expiresAt) - now) / 1000)) : 0;
++
++  return (
++    <div className="space-y-3 pt-2 border-t border-black/5">
++      <p className="text-xs font-bold uppercase tracking-wider text-zinc-400 flex items-center gap-1.5">
++        <Bike size={13} /> Delivery rider
++      </p>
++      <ErrorBox msg={err} />
++
++      {cur ? (
++        <div className="bg-zinc-50 rounded-2xl p-4 space-y-2">
++          <div className="flex items-center justify-between gap-2">
++            <p className="font-bold text-sm text-zinc-900">{cur.riderName}</p>
++            {cur.status === "offered" ? (
++              <Pill tone="amber">Waiting for rider · {secondsLeft}s</Pill>
++            ) : (
++              <Pill tone="green">Rider accepted</Pill>
++            )}
++          </div>
++          <p className="text-xs text-zinc-500">Rider amount {money(cur.riderAmountPaise)} · offered {when(cur.offeredAt)}</p>
++          {orderStatus !== "out_for_delivery" && orderStatus !== "delivered" && (
++            <button disabled={busy} onClick={() => act(() => api(`/admin/orders/${orderId}/unassign`, { method: "POST" }))} className={btnDanger}>
++              Remove rider
++            </button>
++          )}
++        </div>
++      ) : info.canAssign ? (
++        <div className="bg-zinc-50 rounded-2xl p-4 space-y-3">
++          {info.riders.length === 0 ? (
++            <p className="text-xs text-zinc-500">No approved riders yet. Approve applications in the Riders page.</p>
++          ) : (
++            <>
++              <select value={riderId} onChange={(e) => pick(e.target.value)} className={inputCls}>
++                <option value="">Choose a rider…</option>
++                {info.riders.map((r) => (
++                  <option key={r.id} value={r.id}>
++                    {r.name} · {r.online ? "Online" : "Offline"} · {r.active} active
++                  </option>
++                ))}
++              </select>
++              <div className="flex items-center gap-2">
++                <span className="text-xs font-semibold text-zinc-500 whitespace-nowrap">Rider amount ₹</span>
++                <input value={amount} onChange={(e) => setAmount(e.target.value.replace(/[^0-9.]/g, ""))} inputMode="decimal" className={inputCls} placeholder="e.g. 40" />
++              </div>
++              <button
++                disabled={busy || !riderId}
++                onClick={() =>
++                  act(() => api(`/admin/orders/${orderId}/assign`, { method: "POST", body: { riderId, amountPaise: toPaise(amount) } }))
++                }
++                className={btnPrimary}
++              >
++                Assign order
++              </button>
++            </>
++          )}
++        </div>
++      ) : (
++        <p className="text-xs text-zinc-500">Accept the order first, then you can assign a rider.</p>
++      )}
++
++      {info.history.filter((h) => h.status === "declined" || h.status === "expired").length > 0 && (
++        <div className="text-[11px] text-zinc-500 space-y-0.5">
++          {info.history
++            .filter((h) => h.status === "declined" || h.status === "expired")
++            .slice(0, 3)
++            .map((h) => (
++              <p key={h.id}>
++                {h.riderName} {h.status === "declined" ? `declined${h.declineReason ? ` ("${h.declineReason}")` : ""}` : "did not respond"} · {when(h.offeredAt)}
++              </p>
++            ))}
++        </div>
++      )}
++    </div>
++  );
++}
+--- /dev/null
++++ b/src/pages/riders/RiderApplications.tsx
+@@ -0,0 +1,160 @@
++import React, { useEffect, useState } from "react";
++import { Bike, Check, X } from "lucide-react";
++import { api } from "../../api";
++import type { RiderApplication } from "../../riderTypes";
++import { cn, when } from "../../utils";
++import { ErrorBox, Pill, btnGhost, btnGreen, btnDanger, inputCls, toPaise } from "./shared";
++
++type Filter = "pending" | "rejected" | "approved";
++
++export default function RiderApplications({ tick, onChanged }: { tick: number; onChanged: () => void }) {
++  const [filter, setFilter] = useState<Filter>("pending");
++  const [rows, setRows] = useState<RiderApplication[]>([]);
++  const [loading, setLoading] = useState(true);
++  const [err, setErr] = useState("");
++  const [busyId, setBusyId] = useState("");
++  const [rate, setRate] = useState<Record<string, string>>({});
++  const [reason, setReason] = useState<Record<string, string>>({});
++  const [rejecting, setRejecting] = useState("");
++
++  const load = () => {
++    setLoading(true);
++    api<RiderApplication[]>(`/admin/rider-applications?status=${filter}`)
++      .then((r) => {
++        setRows(r);
++        setErr("");
++      })
++      .catch((e: any) => setErr(e?.message || "Could not load applications"))
++      .finally(() => setLoading(false));
++  };
++  useEffect(load, [filter, tick]);
++
++  const run = async (id: string, fn: () => Promise<unknown>) => {
++    setBusyId(id);
++    setErr("");
++    try {
++      await fn();
++      setRejecting("");
++      load();
++      onChanged();
++    } catch (e: any) {
++      setErr(e?.message || "Action failed");
++    } finally {
++      setBusyId("");
++    }
++  };
++
++  return (
++    <div className="space-y-4">
++      <div className="flex gap-2">
++        {(["pending", "rejected", "approved"] as Filter[]).map((f) => (
++          <button
++            key={f}
++            onClick={() => setFilter(f)}
++            className={cn("px-3.5 py-2 rounded-xl text-xs font-bold capitalize", filter === f ? "bg-zinc-900 text-white" : "bg-white border border-black/10 text-zinc-600")}
++          >
++            {f}
++          </button>
++        ))}
++      </div>
++      <ErrorBox msg={err} />
++      {loading ? (
++        <div className="py-12 text-center text-sm text-zinc-400">Loading applications...</div>
++      ) : rows.length === 0 ? (
++        <div className="bg-white rounded-3xl border border-black/5 p-12 text-center text-zinc-500">
++          <Bike size={34} className="mx-auto text-zinc-300 mb-2" />
++          <p className="text-sm">No {filter} applications.</p>
++        </div>
++      ) : (
++        <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
++          {rows.map((a) => (
++            <div key={a.id} className="bg-white p-6 rounded-3xl border border-black/5 shadow-sm space-y-4">
++              <div className="flex items-start justify-between gap-3">
++                <div>
++                  <h4 className="font-bold text-zinc-900">{a.name}</h4>
++                  <p className="text-xs text-zinc-500 mt-0.5">
++                    {a.phone}
++                    {a.email ? ` · ${a.email}` : ""}
++                  </p>
++                </div>
++                <Pill tone={a.status === "approved" ? "green" : a.status === "rejected" ? "red" : "amber"}>
++                  {a.status === "pending" ? "Pending approval" : a.status}
++                </Pill>
++              </div>
++              <div className="grid grid-cols-2 gap-3 text-xs">
++                <div className="bg-zinc-50 rounded-2xl p-3">
++                  <p className="text-zinc-500 font-medium">Vehicle</p>
++                  <p className="font-bold text-zinc-900 mt-0.5">{[a.vehicle.type, a.vehicle.model].filter(Boolean).join(" ") || "—"}</p>
++                  <p className="text-zinc-500">{a.vehicle.number || "No number given"}</p>
++                </div>
++                <div className="bg-zinc-50 rounded-2xl p-3">
++                  <p className="text-zinc-500 font-medium">Licence</p>
++                  <p className="font-bold text-zinc-900 mt-0.5">{a.vehicle.license || "—"}</p>
++                  <p className="text-zinc-500">{a.city || "City not given"}</p>
++                </div>
++              </div>
++              {a.zones.length > 0 && <p className="text-xs text-zinc-500">Zones: <span className="font-semibold text-zinc-800">{a.zones.join(", ")}</span></p>}
++              <p className="text-[11px] text-zinc-400">Applied {when(a.appliedAt)}</p>
++              {a.status === "rejected" && a.rejectReason && <p className="text-xs text-rose-600 bg-rose-50 px-3 py-2 rounded-xl font-medium">Reason: {a.rejectReason}</p>}
++
++              {a.status !== "approved" && (
++                <div className="space-y-3 pt-2 border-t border-black/5">
++                  {rejecting === a.id ? (
++                    <div className="space-y-2">
++                      <input
++                        value={reason[a.id] || ""}
++                        onChange={(e) => setReason({ ...reason, [a.id]: e.target.value })}
++                        placeholder="Reason shown to the rider"
++                        className={inputCls}
++                      />
++                      <div className="flex gap-2">
++                        <button
++                          disabled={busyId === a.id || (reason[a.id] || "").trim().length < 3}
++                          onClick={() => run(a.id, () => api(`/admin/rider-applications/${a.id}/reject`, { method: "POST", body: { reason: reason[a.id].trim() } }))}
++                          className={btnDanger}
++                        >
++                          Confirm reject
++                        </button>
++                        <button onClick={() => setRejecting("")} className={btnGhost}>Cancel</button>
++                      </div>
++                    </div>
++                  ) : (
++                    <div className="flex flex-wrap items-center gap-2">
++                      <span className="text-xs font-semibold text-zinc-500">Per delivery ₹</span>
++                      <input
++                        value={rate[a.id] || ""}
++                        onChange={(e) => setRate({ ...rate, [a.id]: e.target.value.replace(/[^0-9.]/g, "") })}
++                        inputMode="decimal"
++                        placeholder="default"
++                        className={cn(inputCls, "w-24")}
++                      />
++                      <button
++                        disabled={busyId === a.id}
++                        onClick={() =>
++                          run(a.id, () =>
++                            api(`/admin/rider-applications/${a.id}/approve`, {
++                              method: "POST",
++                              body: rate[a.id] ? { perDeliveryPaise: toPaise(rate[a.id]) } : {},
++                            })
++                          )
++                        }
++                        className={cn(btnGreen, "inline-flex items-center gap-1.5")}
++                      >
++                        <Check size={14} /> Approve
++                      </button>
++                      {a.status === "pending" && (
++                        <button onClick={() => setRejecting(a.id)} className={cn(btnGhost, "inline-flex items-center gap-1.5")}>
++                          <X size={14} /> Reject
++                        </button>
++                      )}
++                    </div>
++                  )}
++                </div>
++              )}
++            </div>
++          ))}
++        </div>
++      )}
++    </div>
++  );
++}
+--- /dev/null
++++ b/src/pages/riders/RiderIssues.tsx
+@@ -0,0 +1,84 @@
++import React, { useEffect, useState } from "react";
++import { MessageSquareWarning } from "lucide-react";
++import { api } from "../../api";
++import type { RiderIssueRow } from "../../riderTypes";
++import { cn, when } from "../../utils";
++import { ErrorBox, Pill, btnPrimary, inputCls } from "./shared";
++
++export default function RiderIssues({ tick, onChanged }: { tick: number; onChanged: () => void }) {
++  const [filter, setFilter] = useState<"open" | "resolved">("open");
++  const [rows, setRows] = useState<RiderIssueRow[]>([]);
++  const [loading, setLoading] = useState(true);
++  const [err, setErr] = useState("");
++  const [note, setNote] = useState<Record<string, string>>({});
++  const [busyId, setBusyId] = useState("");
++
++  const load = () => {
++    setLoading(true);
++    api<RiderIssueRow[]>(`/admin/rider-issues?status=${filter}`)
++      .then((r) => {
++        setRows(r);
++        setErr("");
++      })
++      .catch((e: any) => setErr(e?.message || "Could not load issues"))
++      .finally(() => setLoading(false));
++  };
++  useEffect(load, [filter, tick]);
++
++  const resolve = async (id: string) => {
++    setBusyId(id);
++    try {
++      await api(`/admin/rider-issues/${id}/resolve`, { method: "POST", body: { note: (note[id] || "").trim() } });
++      load();
++      onChanged();
++    } catch (e: any) {
++      setErr(e?.message || "Action failed");
++    } finally {
++      setBusyId("");
++    }
++  };
++
++  return (
++    <div className="space-y-4">
++      <div className="flex gap-2">
++        {(["open", "resolved"] as const).map((f) => (
++          <button key={f} onClick={() => setFilter(f)} className={cn("px-3.5 py-2 rounded-xl text-xs font-bold capitalize", filter === f ? "bg-zinc-900 text-white" : "bg-white border border-black/10 text-zinc-600")}>
++            {f}
++          </button>
++        ))}
++      </div>
++      <ErrorBox msg={err} />
++      {loading ? (
++        <div className="py-12 text-center text-sm text-zinc-400">Loading reports...</div>
++      ) : rows.length === 0 ? (
++        <div className="bg-white rounded-3xl border border-black/5 p-12 text-center text-zinc-500">
++          <MessageSquareWarning size={34} className="mx-auto text-zinc-300 mb-2" />
++          <p className="text-sm">No {filter} reports from riders.</p>
++        </div>
++      ) : (
++        <div className="space-y-4">
++          {rows.map((x) => (
++            <div key={x.id} className="bg-white p-5 rounded-3xl border border-black/5 shadow-sm space-y-3">
++              <div className="flex items-start justify-between gap-3">
++                <div>
++                  <p className="font-bold text-zinc-900 text-sm">{x.riderName}</p>
++                  <p className="text-[11px] text-zinc-400">{x.category} · {when(x.createdAt)}</p>
++                </div>
++                <Pill tone={x.status === "open" ? "amber" : "green"}>{x.status}</Pill>
++              </div>
++              <p className="text-sm text-zinc-700 whitespace-pre-wrap">{x.description}</p>
++              {x.status === "open" ? (
++                <div className="flex gap-2">
++                  <input value={note[x.id] || ""} onChange={(e) => setNote({ ...note, [x.id]: e.target.value })} placeholder="Note for your records (optional)" className={inputCls} />
++                  <button disabled={busyId === x.id} onClick={() => resolve(x.id)} className={btnPrimary}>Resolve</button>
++                </div>
++              ) : (
++                x.resolutionNote && <p className="text-xs text-zinc-500">Resolution: {x.resolutionNote}</p>
++              )}
++            </div>
++          ))}
++        </div>
++      )}
++    </div>
++  );
++}
+--- /dev/null
++++ b/src/pages/riders/RiderFleet.tsx
+@@ -0,0 +1,159 @@
++import React, { useEffect, useState } from "react";
++import { Bike, Settings2 } from "lucide-react";
++import { api } from "../../api";
++import type { FleetAnalytics } from "../../riderTypes";
++import { cn, money } from "../../utils";
++import { ErrorBox, Pill, RANGES, Stat, btnGhost, btnPrimary, fmtMinutes, inputCls, rangeBounds, toPaise, toRupees, type RangeId } from "./shared";
++
++export default function RiderFleet({ tick, isOwner, onOpen }: { tick: number; isOwner: boolean; onOpen: (id: string) => void }) {
++  const [range, setRange] = useState<RangeId>("today");
++  const [data, setData] = useState<FleetAnalytics | null>(null);
++  const [loading, setLoading] = useState(true);
++  const [err, setErr] = useState("");
++  const [cfg, setCfg] = useState<{ defaultPaise: number; offerSeconds: number } | null>(null);
++  const [editing, setEditing] = useState(false);
++  const [rate, setRate] = useState("");
++  const [secs, setSecs] = useState("");
++
++  const load = () => {
++    const { from, to } = rangeBounds(range);
++    api<FleetAnalytics>(`/admin/rider-analytics?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}`)
++      .then((d) => {
++        setData(d);
++        setErr("");
++      })
++      .catch((e: any) => setErr(e?.message || "Failed to load riders"))
++      .finally(() => setLoading(false));
++  };
++  useEffect(() => {
++    setLoading(true);
++    load();
++  }, [range, tick]);
++  // online/offline changes come from rider heartbeats, which do not fire the live stream: refresh every 30s
++  useEffect(() => {
++    const t = setInterval(load, 30_000);
++    return () => clearInterval(t);
++  }, [range]);
++
++  useEffect(() => {
++    api<{ defaultPaise: number; offerSeconds: number }>("/admin/rider-settings")
++      .then((c) => {
++        setCfg(c);
++        setRate(toRupees(c.defaultPaise));
++        setSecs(String(c.offerSeconds));
++      })
++      .catch(() => {});
++  }, []);
++
++  const saveCfg = async () => {
++    try {
++      const body = { defaultPaise: toPaise(rate), offerSeconds: parseInt(secs, 10) || 60 };
++      const c = await api<{ defaultPaise: number; offerSeconds: number }>("/admin/rider-settings", { method: "PUT", body });
++      setCfg(c);
++      setEditing(false);
++      setErr("");
++    } catch (e: any) {
++      setErr(e?.message || "Could not save");
++    }
++  };
++
++  const t = data?.totals;
++  return (
++    <div className="space-y-5">
++      <div className="flex flex-wrap items-center justify-between gap-3">
++        <div className="flex gap-2">
++          {RANGES.map((r) => (
++            <button key={r.id} onClick={() => setRange(r.id)} className={cn("px-3.5 py-2 rounded-xl text-xs font-bold", range === r.id ? "bg-zinc-900 text-white" : "bg-white border border-black/10 text-zinc-600")}>
++              {r.label}
++            </button>
++          ))}
++        </div>
++        {cfg && (
++          <button onClick={() => setEditing((v) => !v)} className={cn(btnGhost, "inline-flex items-center gap-1.5")}>
++            <Settings2 size={14} /> Default {money(cfg.defaultPaise)} / delivery · offer {cfg.offerSeconds}s
++          </button>
++        )}
++      </div>
++
++      {editing && cfg && (
++        <div className="bg-white rounded-3xl border border-black/5 p-5 space-y-3">
++          <p className="text-xs text-zinc-500">
++            The default amount is paid to a rider when no amount was set on the order or on the rider. Offers that a rider does not answer in time go back to you.
++          </p>
++          <div className="flex flex-wrap items-center gap-3">
++            <label className="text-xs font-semibold text-zinc-500">Default per delivery ₹</label>
++            <input disabled={!isOwner} value={rate} onChange={(e) => setRate(e.target.value.replace(/[^0-9.]/g, ""))} className={cn(inputCls, "w-24")} />
++            <label className="text-xs font-semibold text-zinc-500">Offer time (seconds)</label>
++            <input disabled={!isOwner} value={secs} onChange={(e) => setSecs(e.target.value.replace(/\D/g, ""))} className={cn(inputCls, "w-20")} />
++            {isOwner ? <button onClick={saveCfg} className={btnPrimary}>Save</button> : <span className="text-[11px] text-zinc-400">Only the Super Admin can change this.</span>}
++          </div>
++        </div>
++      )}
++
++      <ErrorBox msg={err} />
++
++      {t && (
++        <div className="grid grid-cols-2 lg:grid-cols-5 gap-3">
++          <Stat label="Online now" value={`${t.online} / ${t.riders}`} tone={t.online ? "good" : undefined} />
++          <Stat label="Delivered" value={t.delivered} sub={`${fmtMinutes(t.onlineMinutes)} online`} />
++          <Stat label="Rider earnings" value={money(t.earnedPaise)} sub={`${money(t.collectionPaise)} order value`} />
++          <Stat label="Cash with riders" value={money(t.cashInHandPaise)} tone={t.cashInHandPaise ? "warn" : undefined} />
++          <Stat label="Payouts due" value={money(t.balanceDuePaise)} tone={t.balanceDuePaise ? "warn" : undefined} />
++        </div>
++      )}
++
++      {loading && !data ? (
++        <div className="py-12 text-center text-sm text-zinc-400">Loading riders...</div>
++      ) : data && data.riders.length === 0 ? (
++        <div className="bg-white rounded-3xl border border-black/5 p-12 text-center text-zinc-500">
++          <Bike size={34} className="mx-auto text-zinc-300 mb-2" />
++          <p className="text-sm">No approved riders yet. New rider applications appear in the Applications tab.</p>
++        </div>
++      ) : (
++        data && (
++          <div className="bg-white rounded-3xl border border-black/5 shadow-sm overflow-x-auto">
++            <table className="w-full text-left text-sm min-w-[860px]">
++              <thead>
++                <tr className="text-[11px] uppercase tracking-wider text-zinc-400 border-b border-black/5">
++                  <th className="px-5 py-3.5 font-semibold">Rider</th>
++                  <th className="px-3 py-3.5 font-semibold">Status</th>
++                  <th className="px-3 py-3.5 font-semibold text-right">Online</th>
++                  <th className="px-3 py-3.5 font-semibold text-right">Delivered</th>
++                  <th className="px-3 py-3.5 font-semibold text-right">Accepted</th>
++                  <th className="px-3 py-3.5 font-semibold text-right">Rating</th>
++                  <th className="px-3 py-3.5 font-semibold text-right">Earned</th>
++                  <th className="px-3 py-3.5 font-semibold text-right">Cash held</th>
++                  <th className="px-3 py-3.5 font-semibold text-right">Due</th>
++                </tr>
++              </thead>
++              <tbody className="divide-y divide-black/5">
++                {data.riders.map((r) => (
++                  <tr key={r.id} onClick={() => onOpen(r.id)} className="cursor-pointer hover:bg-zinc-50">
++                    <td className="px-5 py-3.5">
++                      <p className="font-bold text-zinc-900">{r.name}</p>
++                      <p className="text-[11px] text-zinc-500">{r.phone}{r.vehicle ? ` · ${r.vehicle}` : ""}</p>
++                    </td>
++                    <td className="px-3 py-3.5">
++                      <Pill tone={r.blocked ? "red" : r.online ? "green" : "gray"}>{r.blocked ? "Suspended" : r.online ? "Online" : "Offline"}</Pill>
++                      {r.active > 0 && <span className="ml-2 text-[11px] font-semibold text-purple-700">{r.active} on the way</span>}
++                    </td>
++                    <td className="px-3 py-3.5 text-right tabular-nums">{fmtMinutes(r.onlineMinutes)}</td>
++                    <td className="px-3 py-3.5 text-right tabular-nums font-semibold">{r.delivered}</td>
++                    <td className="px-3 py-3.5 text-right tabular-nums text-zinc-600">
++                      {r.offered ? `${r.accepted}/${r.offered}` : "—"}
++                      {r.declined + r.expired > 0 && <span className="block text-[10px] text-zinc-400">{r.declined} declined · {r.expired} missed</span>}
++                    </td>
++                    <td className="px-3 py-3.5 text-right tabular-nums">{r.rating ? `${r.rating.toFixed(1)} ★` : "—"}</td>
++                    <td className="px-3 py-3.5 text-right tabular-nums font-semibold">{money(r.earnedPaise)}</td>
++                    <td className={cn("px-3 py-3.5 text-right tabular-nums", r.cashInHandPaise > 0 && "text-amber-700 font-semibold")}>{money(r.cashInHandPaise)}</td>
++                    <td className={cn("px-3 py-3.5 text-right tabular-nums", r.balanceDuePaise > 0 && "text-amber-700 font-semibold")}>{money(r.balanceDuePaise)}</td>
++                  </tr>
++                ))}
++              </tbody>
++            </table>
++          </div>
++        )
++      )}
++    </div>
++  );
++}
+--- /dev/null
++++ b/src/pages/riders/RiderDetailModal.tsx
+@@ -0,0 +1,271 @@
++import React, { useEffect, useState } from "react";
++import { X } from "lucide-react";
++import { api } from "../../api";
++import type { RiderDetail } from "../../riderTypes";
++import { cn, money, when } from "../../utils";
++import { ErrorBox, Pill, Stat, ago, btnDanger, btnGhost, btnGreen, btnPrimary, fmtMinutes, inputCls, rangeBounds, toPaise, toRupees, tzMinutes } from "./shared";
++
++function Section({ title, children }: { title: string; children: React.ReactNode }) {
++  return (
++    <div className="space-y-2">
++      <p className="text-xs font-bold uppercase tracking-wider text-zinc-400">{title}</p>
++      {children}
++    </div>
++  );
++}
++
++const ASSIGN_TONE: Record<string, "green" | "gray" | "red" | "amber" | "blue"> = {
++  offered: "amber",
++  accepted: "blue",
++  completed: "green",
++  declined: "red",
++  expired: "gray",
++  cancelled: "gray",
++};
++
++export default function RiderDetailModal({ riderId, isOwner, onClose, onChanged }: { riderId: string; isOwner: boolean; onClose: () => void; onChanged: () => void }) {
++  const [d, setD] = useState<RiderDetail | null>(null);
++  const [err, setErr] = useState("");
++  const [busy, setBusy] = useState(false);
++  const [payout, setPayout] = useState("");
++  const [payNote, setPayNote] = useState("");
++  const [deposit, setDeposit] = useState("");
++  const [depNote, setDepNote] = useState("");
++  const [rate, setRate] = useState("");
++
++  const load = () => {
++    const { from, to } = rangeBounds("30d");
++    api<RiderDetail>(`/admin/riders/${riderId}/analytics?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&tz=${tzMinutes()}`)
++      .then((r) => {
++        setD(r);
++        setRate(toRupees(r.rider.ratePaise));
++      })
++      .catch((e: any) => setErr(e?.message || "Failed to load rider"));
++  };
++  useEffect(load, [riderId]);
++
++  const act = async (fn: () => Promise<unknown>, after?: () => void) => {
++    setBusy(true);
++    setErr("");
++    try {
++      await fn();
++      after?.();
++      load();
++      onChanged();
++    } catch (e: any) {
++      setErr(e?.message || "Action failed");
++    } finally {
++      setBusy(false);
++    }
++  };
++
++  const maxDel = Math.max(1, ...(d?.series.map((s) => s.delivered) || [1]));
++  const maxOn = Math.max(1, ...(d?.series.map((s) => s.onlineMinutes) || [1]));
++
++  return (
++    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/50 backdrop-blur-sm" onClick={onClose}>
++      <div className="bg-white rounded-3xl w-full max-w-3xl max-h-[92vh] overflow-y-auto shadow-2xl p-6 space-y-6" onClick={(e) => e.stopPropagation()}>
++        <div className="flex items-center justify-between">
++          <h3 className="text-lg font-bold text-zinc-900">{d ? d.rider.name : "Rider"}</h3>
++          <button onClick={onClose} className="p-2 rounded-xl text-zinc-400 hover:bg-zinc-100 hover:text-zinc-900">
++            <X size={18} />
++          </button>
++        </div>
++        <ErrorBox msg={err} />
++        {!d ? (
++          <div className="py-10 text-center text-sm text-zinc-400">Loading rider...</div>
++        ) : (
++          <>
++            <div className="flex flex-wrap items-center gap-2">
++              <Pill tone={d.rider.blocked ? "red" : d.rider.online ? "green" : "gray"}>{d.rider.blocked ? "Suspended" : d.rider.online ? "Online" : "Offline"}</Pill>
++              <span className="text-xs text-zinc-500">{d.rider.phone}{d.rider.email ? ` · ${d.rider.email}` : ""}</span>
++              <span className="text-xs text-zinc-400">· last seen {ago(d.rider.lastSeenAt)}</span>
++              <span className="text-xs text-zinc-400">· joined {when(d.rider.joinedAt)}</span>
++            </div>
++
++            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
++              <Stat label="Delivered (30 days)" value={d.range.delivered} />
++              <Stat label="Earned (30 days)" value={money(d.range.earnedPaise)} />
++              <Stat label="Online (30 days)" value={fmtMinutes(d.range.onlineMinutes)} />
++              <Stat label="Rating" value={d.rider.rating ? `${d.rider.rating.toFixed(1)} ★` : "—"} sub={d.rider.ratingCount ? `${d.rider.ratingCount} reviews` : "no reviews yet"} />
++              <Stat label="Total earned" value={money(d.balances.earnedPaise)} />
++              <Stat label="Paid out" value={money(d.balances.paidPaise)} />
++              <Stat label="Payout due" value={money(d.balances.balanceDuePaise)} tone={d.balances.balanceDuePaise ? "warn" : undefined} />
++              <Stat label="Cash held" value={money(d.balances.cashInHandPaise)} tone={d.balances.cashInHandPaise ? "warn" : undefined} />
++            </div>
++
++            <Section title="Last 30 days">
++              {d.series.length === 0 ? (
++                <p className="text-xs text-zinc-400">No activity yet.</p>
++              ) : (
++                <div className="overflow-x-auto">
++                  <div className="flex items-end gap-1.5 h-28 min-w-max pb-1">
++                    {d.series.map((s) => (
++                      <div key={s.day} className="flex flex-col items-center gap-1 w-9" title={`${s.day}: ${s.delivered} delivered, ${fmtMinutes(s.onlineMinutes)} online, ${money(s.earnedPaise)}`}>
++                        <div className="flex items-end gap-0.5 h-20">
++                          <div className="w-3 rounded-t bg-emerald-500" style={{ height: `${(s.delivered / maxDel) * 100}%`, minHeight: s.delivered ? 3 : 0 }} />
++                          <div className="w-3 rounded-t bg-sky-300" style={{ height: `${(s.onlineMinutes / maxOn) * 100}%`, minHeight: s.onlineMinutes ? 3 : 0 }} />
++                        </div>
++                        <span className="text-[9px] text-zinc-400">{s.day.slice(5)}</span>
++                      </div>
++                    ))}
++                  </div>
++                  <p className="text-[10px] text-zinc-400"><span className="text-emerald-600">■</span> delivered · <span className="text-sky-400">■</span> time online</p>
++                </div>
++              )}
++            </Section>
++
++            <Section title="Profile">
++              <div className="bg-zinc-50 rounded-2xl p-4 text-xs text-zinc-600 space-y-1">
++                <p>Vehicle: <b className="text-zinc-900">{[d.rider.vehicle.type, d.rider.vehicle.model, d.rider.vehicle.number].filter(Boolean).join(" · ") || "—"}</b></p>
++                <p>Licence: <b className="text-zinc-900">{d.rider.vehicle.license || "—"}</b> · City: <b className="text-zinc-900">{d.rider.city || "—"}</b></p>
++                <p>Zones: <b className="text-zinc-900">{d.rider.zones.join(", ") || "—"}</b></p>
++              </div>
++            </Section>
++
++            <Section title="Pay rate">
++              <div className="flex flex-wrap items-center gap-2">
++                <span className="text-xs font-semibold text-zinc-500">Per delivery ₹</span>
++                <input value={rate} onChange={(e) => setRate(e.target.value.replace(/[^0-9.]/g, ""))} className={cn(inputCls, "w-24")} />
++                <button disabled={busy} onClick={() => act(() => api(`/admin/riders/${riderId}/rate`, { method: "PATCH", body: { perDeliveryPaise: toPaise(rate) } }))} className={btnGhost}>
++                  Save rate
++                </button>
++                <span className="text-[11px] text-zinc-400">Used when an order is assigned without its own amount.</span>
++              </div>
++            </Section>
++
++            <Section title="Money">
++              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
++                <div className="bg-zinc-50 rounded-2xl p-4 space-y-2">
++                  <p className="text-xs font-bold text-zinc-800">Cash received from rider</p>
++                  <p className="text-[11px] text-zinc-500">Rider is holding {money(d.balances.cashInHandPaise)} from cash orders.</p>
++                  <div className="flex gap-2">
++                    <input value={deposit} onChange={(e) => setDeposit(e.target.value.replace(/[^0-9.]/g, ""))} placeholder="₹ amount" className={inputCls} inputMode="decimal" />
++                    <button disabled={busy || !deposit} onClick={() => act(() => api(`/admin/riders/${riderId}/cash-deposits`, { method: "POST", body: { amountPaise: toPaise(deposit), note: depNote.trim() } }), () => { setDeposit(""); setDepNote(""); })} className={btnGreen}>
++                      Record
++                    </button>
++                  </div>
++                  <input value={depNote} onChange={(e) => setDepNote(e.target.value)} placeholder="Note (optional)" className={inputCls} />
++                </div>
++                <div className="bg-zinc-50 rounded-2xl p-4 space-y-2">
++                  <p className="text-xs font-bold text-zinc-800">Pay the rider</p>
++                  <p className="text-[11px] text-zinc-500">Balance due {money(d.balances.balanceDuePaise)}.</p>
++                  {isOwner ? (
++                    <>
++                      <div className="flex gap-2">
++                        <input value={payout} onChange={(e) => setPayout(e.target.value.replace(/[^0-9.]/g, ""))} placeholder="₹ amount" className={inputCls} inputMode="decimal" />
++                        <button disabled={busy || !payout} onClick={() => act(() => api(`/admin/riders/${riderId}/payouts`, { method: "POST", body: { amountPaise: toPaise(payout), note: payNote.trim() } }), () => { setPayout(""); setPayNote(""); })} className={btnPrimary}>
++                          Record payout
++                        </button>
++                      </div>
++                      <input value={payNote} onChange={(e) => setPayNote(e.target.value)} placeholder="Note, e.g. UPI reference" className={inputCls} />
++                    </>
++                  ) : (
++                    <p className="text-[11px] text-zinc-400">Only the Super Admin can record payouts.</p>
++                  )}
++                </div>
++              </div>
++            </Section>
++
++            <Section title="Payout details">
++              {d.paymentMethods.length === 0 ? (
++                <p className="text-xs text-zinc-400">The rider has not added a UPI ID or bank account.</p>
++              ) : (
++                <div className="space-y-1.5">
++                  {d.paymentMethods.map((m) => (
++                    <p key={m.id} className="text-xs text-zinc-700 bg-zinc-50 rounded-xl px-3 py-2">
++                      <b>{m.type}</b> · {m.value}{m.ifsc ? ` · ${m.ifsc}` : ""}{m.holder ? ` · ${m.holder}` : ""}
++                    </p>
++                  ))}
++                  {!isOwner && <p className="text-[11px] text-zinc-400">Account numbers are hidden. The Super Admin sees them in full.</p>}
++                </div>
++              )}
++            </Section>
++
++            <Section title="Recent deliveries">
++              {d.recentDeliveries.length === 0 ? (
++                <p className="text-xs text-zinc-400">No deliveries yet.</p>
++              ) : (
++                <div className="divide-y divide-black/5 border border-black/5 rounded-2xl overflow-hidden text-xs">
++                  {d.recentDeliveries.map((x) => (
++                    <div key={x.orderId} className="flex items-center justify-between px-4 py-2.5 bg-white gap-3">
++                      <span className="font-semibold text-zinc-800">#{x.shortId} <span className="font-normal text-zinc-400">· {when(x.deliveredAt)}</span></span>
++                      <span className="text-zinc-500 whitespace-nowrap">{x.paymentType} {money(x.totalPaise)} · earned <b className="text-zinc-900">{money(x.earningPaise)}</b></span>
++                    </div>
++                  ))}
++                </div>
++              )}
++            </Section>
++
++            <Section title="Order offers">
++              {d.assignments.length === 0 ? (
++                <p className="text-xs text-zinc-400">No orders have been assigned yet.</p>
++              ) : (
++                <div className="divide-y divide-black/5 border border-black/5 rounded-2xl overflow-hidden text-xs">
++                  {d.assignments.map((a, i) => (
++                    <div key={`${a.orderId}-${i}`} className="flex items-center justify-between px-4 py-2.5 bg-white gap-3">
++                      <span className="font-semibold text-zinc-800">#{a.shortId} <span className="font-normal text-zinc-400">· {when(a.offeredAt)}</span></span>
++                      <span className="flex items-center gap-2">
++                        {a.declineReason && <span className="text-zinc-400 truncate max-w-[10rem]">"{a.declineReason}"</span>}
++                        <span className="text-zinc-500">{money(a.riderAmountPaise)}</span>
++                        <Pill tone={ASSIGN_TONE[a.status] || "gray"}>{a.status}</Pill>
++                      </span>
++                    </div>
++                  ))}
++                </div>
++              )}
++            </Section>
++
++            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
++              <Section title="Payouts">
++                {d.payouts.length === 0 ? <p className="text-xs text-zinc-400">None yet.</p> : d.payouts.map((p) => (
++                  <p key={p.id} className="text-xs text-zinc-600">{when(p.at)} · <b className="text-zinc-900">{money(p.amountPaise)}</b>{p.note ? ` · ${p.note}` : ""}</p>
++                ))}
++              </Section>
++              <Section title="Cash received">
++                {d.deposits.length === 0 ? <p className="text-xs text-zinc-400">None yet.</p> : d.deposits.map((p) => (
++                  <p key={p.id} className="text-xs text-zinc-600">{when(p.at)} · <b className="text-zinc-900">{money(p.amountPaise)}</b>{p.note ? ` · ${p.note}` : ""}</p>
++                ))}
++              </Section>
++            </div>
++
++            <Section title="Online history">
++              {d.sessions.length === 0 ? <p className="text-xs text-zinc-400">No sessions yet.</p> : d.sessions.map((s, i) => (
++                <p key={i} className="text-xs text-zinc-600">
++                  {when(s.startedAt)} → {s.endedAt ? when(s.endedAt) : "still online or app closed"}
++                </p>
++              ))}
++            </Section>
++
++            {d.issues.length > 0 && (
++              <Section title="Reports from this rider">
++                {d.issues.map((x) => (
++                  <div key={x.id} className="bg-zinc-50 rounded-xl px-3 py-2 text-xs text-zinc-700">
++                    <p><b>{x.category}</b> · {when(x.createdAt)} · <Pill tone={x.status === "open" ? "amber" : "green"}>{x.status}</Pill></p>
++                    <p className="mt-1 whitespace-pre-wrap">{x.description}</p>
++                  </div>
++                ))}
++              </Section>
++            )}
++
++            <div className="pt-2 border-t border-black/5 flex gap-2">
++              {d.rider.blocked ? (
++                <button disabled={busy} onClick={() => act(() => api(`/admin/riders/${riderId}/reinstate`, { method: "POST" }))} className={btnGreen}>Reinstate rider</button>
++              ) : (
++                <button
++                  disabled={busy}
++                  onClick={() => {
++                    if (window.confirm(`Suspend ${d.rider.name}? They will be signed out and lose any open offers.`)) act(() => api(`/admin/riders/${riderId}/suspend`, { method: "POST" }));
++                  }}
++                  className={btnDanger}
++                >
++                  Suspend rider
++                </button>
++              )}
++            </div>
++          </>
++        )}
++      </div>
++    </div>
++  );
++}
